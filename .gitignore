@@ -1,0 +1,7 @@
+.DS_Store
+.build/
+.swiftpm/
+SSH Term.app/
+SSHClient.app/
+*.zip
+*.log

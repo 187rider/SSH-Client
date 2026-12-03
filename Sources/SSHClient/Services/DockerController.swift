@@ -1,0 +1,241 @@
+@preconcurrency import Citadel
+import Foundation
+import NIOCore
+
+struct DockerContainer: Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let image: String
+    let status: String
+    let state: String
+    let ports: String
+
+    var isRunning: Bool {
+        state.lowercased() == "running"
+    }
+}
+
+struct DockerImage: Identifiable, Hashable, Sendable {
+    var id: String { imageId + ":" + tag }
+    let repository: String
+    let tag: String
+    let imageId: String
+    let size: String
+    let createdSince: String
+}
+
+@MainActor
+final class DockerController: ObservableObject, Identifiable {
+    let id = UUID()
+    let host: SSHHost
+    let passwordOverride: String?
+
+    @Published var isLoading = false
+    @Published var isConnected = false
+    @Published var errorMessage: String?
+    @Published var containers: [DockerContainer] = []
+    @Published var images: [DockerImage] = []
+    @Published var logsText: String?
+    @Published var logsTitle: String = ""
+
+    nonisolated(unsafe) private var sshClient: SSHClient?
+    private var ownsClient = true
+
+    init(host: SSHHost, passwordOverride: String? = nil) {
+        self.host = host
+        self.passwordOverride = passwordOverride
+    }
+
+    func attach(sharedClient: SSHClient) {
+        ownsClient = false
+        sshClient = sharedClient
+        isConnected = true
+        isLoading = true
+        errorMessage = nil
+        Task.detached { [weak self] in
+            await self?.refreshNow()
+        }
+    }
+
+    func connectAndRefresh() {
+        ownsClient = true
+        isLoading = true
+        errorMessage = nil
+        let host = self.host
+        let pwOverride = self.passwordOverride
+        let allHosts = AppStore.shared.data.hosts
+        let trustService = HostKeyTrustService.shared
+
+        Task.detached { [weak self] in
+            guard let self else { return }
+            do {
+                let client = try await SSHConnectionFactory.connect(
+                    host: host,
+                    passwordOverride: pwOverride,
+                    allHosts: allHosts,
+                    trustService: trustService
+                )
+                self.sshClient = client
+                await MainActor.run { self.isConnected = true }
+                await self.refreshNow()
+            } catch {
+                await MainActor.run {
+                    self.isLoading = false
+                    self.errorMessage = SSHErrorFormatter.describe(error)
+                }
+            }
+        }
+    }
+
+    func disconnect() {
+        let client = sshClient
+        let shouldClose = ownsClient
+        sshClient = nil
+        isConnected = false
+        if shouldClose, let client {
+            Task { try? await client.close() }
+        }
+    }
+
+    func refresh() {
+        isLoading = true
+        Task.detached { [weak self] in
+            await self?.refreshNow()
+        }
+    }
+
+    nonisolated private func refreshNow() async {
+        guard let client = sshClient else { return }
+        let bin = host.containerRuntime.rawValue
+        let cmd = """
+        echo "===CONTAINERS==="
+        \(bin) ps -a --format '{{json .}}' 2>&1
+        echo "===IMAGES==="
+        \(bin) images --format '{{json .}}' 2>&1
+        """
+        do {
+            let buf = try await client.executeCommand(cmd)
+            let raw = String(buffer: buf)
+            let parsed = Self.parseOutput(raw)
+            await MainActor.run {
+                self.containers = parsed.containers
+                self.images = parsed.images
+                self.isLoading = false
+                if let err = parsed.error {
+                    self.errorMessage = err
+                } else {
+                    self.errorMessage = nil
+                }
+            }
+        } catch {
+            await MainActor.run {
+                self.isLoading = false
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func performAction(_ action: String, containerId: String) {
+        isLoading = true
+        let bin = host.containerRuntime.rawValue
+        Task.detached { [weak self] in
+            guard let self, let client = self.sshClient else { return }
+            do {
+                _ = try await client.executeCommand("\(bin) \(action) \(containerId)")
+                await self.refreshNow()
+            } catch {
+                await MainActor.run {
+                    self.isLoading = false
+                    self.errorMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func fetchLogs(for container: DockerContainer) {
+        logsTitle = "Logs · \(container.name)"
+        logsText = "Loading logs…"
+        let bin = host.containerRuntime.rawValue
+        Task.detached { [weak self] in
+            guard let client = self?.sshClient else { return }
+            do {
+                let buf = try await client.executeCommand("\(bin) logs --tail 250 \(container.id) 2>&1")
+                let text = String(buffer: buf)
+                await MainActor.run {
+                    self?.logsText = text.isEmpty ? "(No log output)" : text
+                }
+            } catch {
+                await MainActor.run {
+                    self?.logsText = "Error: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func inspectContainer(_ container: DockerContainer) {
+        logsTitle = "Inspect · \(container.name)"
+        logsText = "Inspecting…"
+        let bin = host.containerRuntime.rawValue
+        Task.detached { [weak self] in
+            guard let client = self?.sshClient else { return }
+            do {
+                let buf = try await client.executeCommand("\(bin) inspect \(container.id) 2>&1")
+                let text = String(buffer: buf)
+                await MainActor.run {
+                    self?.logsText = text
+                }
+            } catch {
+                await MainActor.run {
+                    self?.logsText = "Error: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    nonisolated private static func parseOutput(_ raw: String) -> (containers: [DockerContainer], images: [DockerImage], error: String?) {
+        let sections = ServerMonitorController.splitSections(raw)
+        var containers: [DockerContainer] = []
+        var images: [DockerImage] = []
+        var errorLine: String?
+
+        for line in (sections["CONTAINERS"] ?? "").components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            guard let data = trimmed.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                if errorLine == nil { errorLine = trimmed }
+                continue
+            }
+            containers.append(
+                DockerContainer(
+                    id: obj["ID"] as? String ?? UUID().uuidString,
+                    name: obj["Names"] as? String ?? "container",
+                    image: obj["Image"] as? String ?? "",
+                    status: obj["Status"] as? String ?? "",
+                    state: obj["State"] as? String ?? "",
+                    ports: obj["Ports"] as? String ?? ""
+                )
+            )
+        }
+
+        for line in (sections["IMAGES"] ?? "").components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            guard let data = trimmed.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                continue
+            }
+            images.append(
+                DockerImage(
+                    repository: obj["Repository"] as? String ?? "<none>",
+                    tag: obj["Tag"] as? String ?? "<none>",
+                    imageId: obj["ID"] as? String ?? UUID().uuidString,
+                    size: obj["Size"] as? String ?? "",
+                    createdSince: obj["CreatedSince"] as? String ?? ""
+                )
+            )
+        }
+
+        return (containers, images, containers.isEmpty && images.isEmpty ? errorLine : nil)
+    }
+}
