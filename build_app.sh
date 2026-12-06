@@ -46,6 +46,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 	<string>15.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>SSH Client requires Local Network access to connect to SSH, SFTP, and Docker hosts on your LAN.</string>
 </dict>
 </plist>
 PLIST

@@ -118,8 +118,18 @@ final class ServerMonitorController: ObservableObject, Identifiable {
 
         pollTask = Task.detached { [weak self] in
             guard let self else { return }
+            var consecutiveFailures = 0
             while !Task.isCancelled && sharedClient.isConnected {
-                await self.pollOnce(client: sharedClient)
+                let ok = await self.pollOnce(client: sharedClient)
+                if ok {
+                    consecutiveFailures = 0
+                } else {
+                    consecutiveFailures += 1
+                    if consecutiveFailures >= 2 {
+                        await MainActor.run { self.isRunning = false }
+                        break
+                    }
+                }
                 let interval = await MainActor.run {
                     Double(max(1, AppStore.shared.data.settings.statusIntervalSeconds))
                 }
@@ -193,8 +203,9 @@ final class ServerMonitorController: ObservableObject, Identifiable {
         }
     }
 
-    nonisolated private func pollOnce(client: SSHClient) async {
-        guard !SecurityLockService.isCurrentlyLocked else { return }
+    @discardableResult
+    nonisolated private func pollOnce(client: SSHClient) async -> Bool {
+        guard !SecurityLockService.isCurrentlyLocked else { return true }
         let script = """
         echo "===HOST==="; hostname; uname -srm; sshd -V 2>&1 | head -n 1 || true
         echo "===CPUINFO==="; grep -m1 'model name' /proc/cpuinfo 2>/dev/null || grep -m1 'Model' /proc/cpuinfo 2>/dev/null || uname -m; grep -E 'cpu MHz' /proc/cpuinfo 2>/dev/null | head -n 16 || true
@@ -213,10 +224,13 @@ final class ServerMonitorController: ObservableObject, Identifiable {
             await MainActor.run {
                 self.parseMetrics(raw)
             }
+            return true
         } catch {
+            let msg = SSHErrorFormatter.describe(error)
             await MainActor.run {
-                self.errorMessage = error.localizedDescription
+                self.errorMessage = msg
             }
+            return false
         }
     }
 

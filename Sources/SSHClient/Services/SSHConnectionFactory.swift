@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 @preconcurrency import Citadel
 import NIOCore
@@ -29,6 +30,36 @@ enum SSHErrorFormatter {
         }
         if let proxyErr = error as? OutboundProxyError {
             return proxyErr.localizedDescription
+        }
+        if let sftpErr = error as? SFTPError {
+            switch sftpErr {
+            case .connectionClosed, .missingResponse, .noResponseTarget, .invalidResponse:
+                return "SFTP is not supported or closed by this server (common on BusyBox/Dropbear routers without sftp-server)."
+            case .errorStatus(let status):
+                return status.message.isEmpty ? "SFTP server returned status \(status.errorCode)." : "SFTP error: \(status.message)"
+            case .unsupportedVersion(let ver):
+                return "Unsupported SFTP protocol version (\(ver))."
+            case .fileHandleInvalid:
+                return "Remote file handle became invalid."
+            case .unknownMessage, .invalidPayload:
+                return "Unexpected SFTP response from server (sftp-server may be missing or incompatible)."
+            }
+        }
+        if let ioErr = error as? IOError {
+            switch ioErr.errnoCode {
+            case EPERM, EACCES:
+                return "Local Network access blocked by macOS (EPERM). Enable SSH Client in System Settings → Privacy & Security → Local Network, then click Reconnect."
+            case ECONNREFUSED:
+                return "Connection refused by server (port closed or SSH daemon not running)."
+            case ECONNRESET, EPIPE:
+                return "Connection reset by peer (remote host closed the connection — check username, auth, or router session limits)."
+            case EHOSTUNREACH, ENETUNREACH:
+                return "Host or network unreachable."
+            case ETIMEDOUT:
+                return "Connection timed out."
+            default:
+                return "Network I/O error: \(ioErr.localizedDescription)"
+            }
         }
         if let chanErr = error as? ChannelError {
             switch chanErr {

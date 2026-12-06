@@ -302,6 +302,15 @@ struct TerminalPaneView: View {
                         .font(.caption)
                         .lineLimit(2)
                     Spacer()
+                    if msg.contains("Local Network") {
+                        Button("Local Network Settings") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                     Button("Reconnect") { session.reconnect() }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
