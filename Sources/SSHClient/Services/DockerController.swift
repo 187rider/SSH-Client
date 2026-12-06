@@ -112,10 +112,15 @@ final class DockerController: ObservableObject, Identifiable {
         guard let client = sshClient else { return }
         let bin = host.containerRuntime.rawValue
         let cmd = """
+        if ! command -v \(bin) >/dev/null 2>&1; then
+            echo "===ERROR==="
+            echo "\(bin.capitalized) is not installed on this server."
+            exit 0
+        fi
         echo "===CONTAINERS==="
-        \(bin) ps -a --format '{{json .}}' 2>&1
+        \(bin) ps -a --format '{{json .}}' 2>&1 || true
         echo "===IMAGES==="
-        \(bin) images --format '{{json .}}' 2>&1
+        \(bin) images --format '{{json .}}' 2>&1 || true
         """
         do {
             let buf = try await client.executeCommand(cmd)
@@ -134,7 +139,7 @@ final class DockerController: ObservableObject, Identifiable {
         } catch {
             await MainActor.run {
                 self.isLoading = false
-                self.errorMessage = error.localizedDescription
+                self.errorMessage = SSHErrorFormatter.describe(error)
             }
         }
     }
@@ -168,7 +173,7 @@ final class DockerController: ObservableObject, Identifiable {
             } catch {
                 await MainActor.run {
                     self.isLoading = false
-                    self.errorMessage = error.localizedDescription
+                    self.errorMessage = SSHErrorFormatter.describe(error)
                 }
             }
         }
@@ -190,14 +195,14 @@ final class DockerController: ObservableObject, Identifiable {
         Task.detached { [weak self] in
             guard !SecurityLockService.isCurrentlyLocked, let client = self?.sshClient else { return }
             do {
-                let buf = try await client.executeCommand("\(bin) logs --tail 250 \(quotedId) 2>&1")
+                let buf = try await client.executeCommand("\(bin) logs --tail 250 \(quotedId) 2>&1 || true")
                 let text = String(buffer: buf)
                 await MainActor.run {
                     self?.logsText = text.isEmpty ? "(No log output)" : text
                 }
             } catch {
                 await MainActor.run {
-                    self?.logsText = "Error: \(error.localizedDescription)"
+                    self?.logsText = "Error: \(SSHErrorFormatter.describe(error))"
                 }
             }
         }
@@ -219,14 +224,14 @@ final class DockerController: ObservableObject, Identifiable {
         Task.detached { [weak self] in
             guard !SecurityLockService.isCurrentlyLocked, let client = self?.sshClient else { return }
             do {
-                let buf = try await client.executeCommand("\(bin) inspect \(quotedId) 2>&1")
+                let buf = try await client.executeCommand("\(bin) inspect \(quotedId) 2>&1 || true")
                 let text = String(buffer: buf)
                 await MainActor.run {
                     self?.logsText = text
                 }
             } catch {
                 await MainActor.run {
-                    self?.logsText = "Error: \(error.localizedDescription)"
+                    self?.logsText = "Error: \(SSHErrorFormatter.describe(error))"
                 }
             }
         }
@@ -234,6 +239,9 @@ final class DockerController: ObservableObject, Identifiable {
 
     nonisolated private static func parseOutput(_ raw: String) -> (containers: [DockerContainer], images: [DockerImage], error: String?) {
         let sections = ServerMonitorController.splitSections(raw)
+        if let explicitErr = sections["ERROR"]?.trimmingCharacters(in: .whitespacesAndNewlines), !explicitErr.isEmpty {
+            return ([], [], explicitErr)
+        }
         var containers: [DockerContainer] = []
         var images: [DockerImage] = []
         var errorLine: String?
@@ -280,6 +288,13 @@ final class DockerController: ObservableObject, Identifiable {
             )
         }
 
-        return (containers, images, containers.isEmpty && images.isEmpty ? errorLine : nil)
+        if containers.isEmpty && images.isEmpty, let err = errorLine {
+            let lower = err.lowercased()
+            if lower.contains("permission denied") && lower.contains("docker") {
+                return ([], [], "\(err) (Add this SSH user to the 'docker' group or connect as root.)")
+            }
+            return ([], [], err)
+        }
+        return (containers, images, nil)
     }
 }

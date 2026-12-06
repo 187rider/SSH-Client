@@ -96,6 +96,9 @@ enum SSHErrorFormatter {
         if raw.contains("Disconnected") {
             return "SSH handshake disconnected. Check server port, authentication, or host reachability."
         }
+        if raw.contains("CommandFailed") {
+            return "Remote command failed on server (check whether the requested tool is installed and this user has permission to run it)."
+        }
         return error.localizedDescription
     }
 }
