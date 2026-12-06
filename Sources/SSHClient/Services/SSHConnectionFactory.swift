@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 @preconcurrency import Citadel
 import NIOCore
+import NIOPosix
 
 enum SSHConnectionError: LocalizedError {
     case jumpHostLoop
@@ -30,6 +31,15 @@ enum SSHErrorFormatter {
         }
         if let proxyErr = error as? OutboundProxyError {
             return proxyErr.localizedDescription
+        }
+        if let nioConnErr = error as? NIOConnectionError {
+            if let inner = nioConnErr.connectionErrors.last?.error {
+                return describe(inner)
+            }
+            if let dnsErr = nioConnErr.dnsAError ?? nioConnErr.dnsAAAAError {
+                return "DNS lookup failed for \(nioConnErr.host): \(dnsErr.localizedDescription)"
+            }
+            return "Could not connect to \(nioConnErr.host):\(nioConnErr.port) (\(nioConnErr.description))."
         }
         if let sftpErr = error as? SFTPError {
             switch sftpErr {
@@ -315,16 +325,40 @@ enum SSHConnectionFactory {
         }
     }
 
-    /// Retries once on a transient initial TCP reset (errno 54 / ECONNRESET), which commonly occurs
-    /// on first launch right after macOS Keychain or Local Network privacy prompts settle.
+    /// Retries transient initial connection errors (such as ECONNRESET / EPERM / EHOSTUNREACH
+    /// wrapped in NIOPosix.NIOConnectionError or NIOCore.IOError), which commonly occur on
+    /// first launch right after macOS Keychain or Local Network privacy prompts settle.
     private static func attemptWithResetRetry(
         operation: () async throws -> SSHClient
     ) async throws -> SSHClient {
-        do {
-            return try await operation()
-        } catch let ioErr as IOError where ioErr.errnoCode == ECONNRESET {
-            try? await Task.sleep(for: .milliseconds(350))
-            return try await operation()
+        let retryDelaysMs: [UInt64] = [350, 750]
+        var lastError: Error?
+        for attemptIndex in 0...retryDelaysMs.count {
+            do {
+                return try await operation()
+            } catch {
+                lastError = error
+                guard attemptIndex < retryDelaysMs.count, isTransientConnectError(error) else {
+                    throw error
+                }
+                try? await Task.sleep(for: .milliseconds(retryDelaysMs[attemptIndex]))
+            }
         }
+        throw lastError ?? SSHClientError.allAuthenticationOptionsFailed
+    }
+
+    private static func isTransientConnectError(_ error: Error) -> Bool {
+        if let nioConnErr = error as? NIOConnectionError {
+            return nioConnErr.connectionErrors.contains { isTransientConnectError($0.error) }
+        }
+        if let ioErr = error as? IOError {
+            switch ioErr.errnoCode {
+            case ECONNRESET, EPIPE, EPERM, EHOSTUNREACH, ENETUNREACH, EAGAIN:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
     }
 }
