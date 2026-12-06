@@ -430,6 +430,7 @@ final class TerminalSession: ObservableObject, Identifiable, TerminalViewDelegat
     // MARK: - Actions
 
     func sendBytes(_ bytes: [UInt8]) {
+        guard !SecurityLockService.isCurrentlyLocked else { return }
         if isLocal {
             localProcess?.send(data: ArraySlice(bytes))
             return

@@ -66,26 +66,36 @@ final class AppStore: ObservableObject {
 
     // MARK: - Host CRUD
 
-    func addHost(_ host: SSHHost, password: String? = nil) {
-        data.hosts.append(host)
+    @discardableResult
+    func addHost(_ host: SSHHost, password: String? = nil) -> Bool {
         if let password, !password.isEmpty {
-            KeychainService.shared.saveHostPassword(password, for: host.id)
+            guard KeychainService.shared.saveHostPassword(password, for: host.id) else {
+                return false
+            }
         }
+        data.hosts.append(host)
+        persistNow()
+        return true
     }
 
-    func updateHost(_ host: SSHHost, password: String? = nil) {
+    @discardableResult
+    func updateHost(_ host: SSHHost, password: String? = nil) -> Bool {
+        if let password {
+            if password.isEmpty {
+                KeychainService.shared.deleteHostPassword(for: host.id)
+            } else {
+                guard KeychainService.shared.saveHostPassword(password, for: host.id) else {
+                    return false
+                }
+            }
+        }
         if let idx = data.hosts.firstIndex(where: { $0.id == host.id }) {
             data.hosts[idx] = host
         } else {
             data.hosts.append(host)
         }
-        if let password {
-            if password.isEmpty {
-                KeychainService.shared.deleteHostPassword(for: host.id)
-            } else {
-                KeychainService.shared.saveHostPassword(password, for: host.id)
-            }
-        }
+        persistNow()
+        return true
     }
 
     func deleteHost(_ host: SSHHost) {
@@ -120,9 +130,19 @@ final class AppStore: ObservableObject {
 
     // MARK: - Keys
 
-    func addKey(_ key: SSHKeyItem, privateKey: String, passphrase: String?) {
+    @discardableResult
+    func addKey(_ key: SSHKeyItem, privateKey: String, passphrase: String?) -> Bool {
+        guard KeychainService.shared.savePrivateKey(privateKey, passphrase: passphrase, for: key.id),
+              KeychainService.shared.saveKeychainEntrySecrets(
+                password: nil,
+                privateKey: privateKey,
+                publicKey: key.publicKey,
+                passphrase: passphrase,
+                for: key.id
+              ) else {
+            return false
+        }
         data.keys.append(key)
-        KeychainService.shared.savePrivateKey(privateKey, passphrase: passphrase, for: key.id)
         if !data.keychainEntries.contains(where: { $0.id == key.id }) {
             let entry = KeychainEntry(
                 id: key.id,
@@ -136,14 +156,8 @@ final class AppStore: ObservableObject {
             )
             data.keychainEntries.append(entry)
         }
-        KeychainService.shared.saveKeychainEntrySecrets(
-            password: nil,
-            privateKey: privateKey,
-            publicKey: key.publicKey,
-            passphrase: passphrase,
-            for: key.id
-        )
         persistNow()
+        return true
     }
 
     func deleteKey(_ key: SSHKeyItem) {
@@ -160,32 +174,40 @@ final class AppStore: ObservableObject {
 
     // MARK: - Keychain Vault Entries
 
-    func addKeychainEntry(_ entry: KeychainEntry, password: String?, privateKey: String?, passphrase: String?) {
-        data.keychainEntries.append(entry)
-        KeychainService.shared.saveKeychainEntrySecrets(
+    @discardableResult
+    func addKeychainEntry(_ entry: KeychainEntry, password: String?, privateKey: String?, passphrase: String?) -> Bool {
+        guard KeychainService.shared.saveKeychainEntrySecrets(
             password: password,
             privateKey: privateKey,
             publicKey: entry.publicKey,
             passphrase: passphrase,
             for: entry.id
-        )
+        ) else {
+            return false
+        }
+        data.keychainEntries.append(entry)
         persistNow()
+        return true
     }
 
-    func updateKeychainEntry(_ entry: KeychainEntry, password: String?, privateKey: String?, passphrase: String?) {
+    @discardableResult
+    func updateKeychainEntry(_ entry: KeychainEntry, password: String?, privateKey: String?, passphrase: String?) -> Bool {
+        guard KeychainService.shared.saveKeychainEntrySecrets(
+            password: password,
+            privateKey: privateKey,
+            publicKey: entry.publicKey,
+            passphrase: passphrase,
+            for: entry.id
+        ) else {
+            return false
+        }
         if let idx = data.keychainEntries.firstIndex(where: { $0.id == entry.id }) {
             data.keychainEntries[idx] = entry
         } else {
             data.keychainEntries.append(entry)
         }
-        KeychainService.shared.saveKeychainEntrySecrets(
-            password: password,
-            privateKey: privateKey,
-            publicKey: entry.publicKey,
-            passphrase: passphrase,
-            for: entry.id
-        )
         persistNow()
+        return true
     }
 
     func deleteKeychainEntry(_ entry: KeychainEntry) {
@@ -246,18 +268,37 @@ final class AppStore: ObservableObject {
         data.knownHosts.removeAll { $0.hostPort == entry.hostPort }
     }
 
-    // MARK: - Backup & Restore
+    // MARK: - Backup & Restore (AES-256-GCM Encrypted)
 
-    func exportBackup(to url: URL) throws {
+    /// Exports an encrypted `.sshcbak` backup using either the per-vault Keychain Recovery Key
+    /// or a user-chosen passphrase (PBKDF2-HMAC-SHA256 600k + AES-256-GCM).
+    func exportBackup(to url: URL, passphrase: String? = nil) throws {
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let payload = try encoder.encode(data)
-        try payload.write(to: url, options: .atomic)
+        encoder.outputFormatting = [.sortedKeys]
+        let plaintext = try encoder.encode(data)
+        let encrypted: Data
+        if let passphrase, !passphrase.isEmpty {
+            encrypted = try BackupCryptoService.encryptWithPassphrase(plaintext, passphrase: passphrase)
+        } else {
+            encrypted = try BackupCryptoService.encryptWithRecoveryKey(plaintext)
+        }
+        try BackupCryptoService.writeProtectedBackup(encrypted, to: url)
     }
 
-    func importBackup(from url: URL) throws {
+    /// Restores from an encrypted `.sshcbak` backup (or legacy plaintext `.json` backup).
+    /// Throws `.needsRecoveryKey` or `.needsPassphrase` if decryption requires user-supplied credentials.
+    func importBackup(from url: URL, secret: String? = nil) throws {
         let raw = try Data(contentsOf: url)
-        let decoded = try JSONDecoder().decode(AppData.self, from: raw)
+        guard raw.count <= 20 * 1024 * 1024 else {
+            throw BackupCryptoError.fileTooLarge
+        }
+        let jsonData: Data
+        if BackupCryptoService.isEncryptedEnvelope(raw) {
+            jsonData = try BackupCryptoService.decrypt(raw, overrideSecret: secret)
+        } else {
+            jsonData = raw
+        }
+        let decoded = try JSONDecoder().decode(AppData.self, from: jsonData)
         self.data = decoded
         persistNow()
     }

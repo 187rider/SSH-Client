@@ -5,11 +5,13 @@ import NIOCore
 enum SSHConnectionError: LocalizedError {
     case jumpHostLoop
     case jumpHostNotFound
+    case appLocked
 
     var errorDescription: String? {
         switch self {
         case .jumpHostLoop: return "Jump host configuration contains a loop."
         case .jumpHostNotFound: return "Configured jump host could not be found."
+        case .appLocked: return "SSH Client is locked. Unlock before opening new connections."
         }
     }
 }
@@ -64,6 +66,9 @@ enum SSHConnectionFactory {
         allHosts: [SSHHost],
         trustService: HostKeyTrustService
     ) async throws -> SSHClient {
+        guard !SecurityLockService.isCurrentlyLocked else {
+            throw SSHConnectionError.appLocked
+        }
         let (settingsSnapshot, keychainEntries) = await MainActor.run {
             (AppStore.shared.data.settings, AppStore.shared.data.keychainEntries)
         }

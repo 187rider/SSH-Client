@@ -4,11 +4,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT_DIR"
 
-echo "Building SSHClient (release)..."
+echo "Building SSH Client (release)..."
 swift build -c release
 
 BIN_PATH="$(swift build -c release --show-bin-path)/SSHClient"
-APP_DIR="$ROOT_DIR/SSHClient.app"
+APP_DIR="$ROOT_DIR/SSH Client.app"
 
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/SSHClient"
@@ -25,17 +25,17 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>SSHClient</string>
+	<string>SSH Client</string>
 	<key>CFBundleExecutable</key>
 	<string>SSHClient</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.damdin.sshclient</string>
+	<string>com.187rider.ssh-client</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>SSHClient</string>
+	<string>SSH Client</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -50,7 +50,24 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP_DIR"
+SIGN_IDENTITY="${SIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ]; then
+    SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"Developer ID Application: \([^"]*\)".*/Developer ID Application: \1/p' | head -n 1 || true)"
+fi
+if [ -z "$SIGN_IDENTITY" ]; then
+    SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"Apple Development: \([^"]*\)".*/Apple Development: \1/p' | head -n 1 || true)"
+fi
+if [ -z "$SIGN_IDENTITY" ]; then
+    SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(SSHClient[^"]*\)".*/\1/p' | head -n 1 || true)"
+fi
+
+if [ -n "$SIGN_IDENTITY" ]; then
+    echo "Signing with identity: $SIGN_IDENTITY"
+    codesign --force --deep --options runtime --sign "$SIGN_IDENTITY" "$APP_DIR"
+else
+    echo "No codesigning certificate found; using ad-hoc signature (-)."
+    codesign --force --deep --sign - "$APP_DIR"
+fi
 codesign --verify --deep --strict "$APP_DIR"
 touch "$APP_DIR"
 

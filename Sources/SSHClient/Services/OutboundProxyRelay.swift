@@ -32,7 +32,14 @@ final class OutboundProxyRelay: @unchecked Sendable {
         group: EventLoopGroup = MultiThreadedEventLoopGroup.singleton
     ) async throws -> OutboundProxyRelay {
         let proxyHost = proxy.host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !proxyHost.isEmpty, proxy.port > 0 else {
+        let cleanTarget = targetHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !proxyHost.isEmpty,
+              proxy.port > 0, proxy.port <= 65535,
+              !cleanTarget.isEmpty,
+              targetPort > 0, targetPort <= 65535,
+              Self.isSafeHostToken(cleanTarget),
+              Self.isSafeHeaderValue(proxy.username),
+              Self.isSafeHeaderValue(proxyPassword ?? "") else {
             throw OutboundProxyError.unsupportedAddress
         }
 
@@ -58,6 +65,17 @@ final class OutboundProxyRelay: @unchecked Sendable {
 
     func close() {
         serverChannel.close(promise: nil)
+    }
+
+    private static func isSafeHostToken(_ value: String) -> Bool {
+        guard !value.isEmpty, value.count <= 253 else { return false }
+        return !value.unicodeScalars.contains { s in
+            s.value < 0x21 || s.value == 0x7F || s == " " || s == "\r" || s == "\n"
+        }
+    }
+
+    private static func isSafeHeaderValue(_ value: String) -> Bool {
+        !value.unicodeScalars.contains { $0 == "\r" || $0 == "\n" || $0.value == 0 }
     }
 
     private static func connectThroughProxy(
@@ -215,8 +233,13 @@ private final class HTTPConnectClientHandler: ChannelInboundHandler, RemovableCh
         self.promise = promise
     }
 
+    private static let maxHandshakeBufferBytes = 65_536
+
     func channelActive(context: ChannelHandlerContext) {
-        var req = "CONNECT \(targetHost):\(targetPort) HTTP/1.1\r\nHost: \(targetHost):\(targetPort)\r\n"
+        let hostForHeader = targetHost.contains(":") && !targetHost.hasPrefix("[")
+            ? "[\(targetHost)]"
+            : targetHost
+        var req = "CONNECT \(hostForHeader):\(targetPort) HTTP/1.1\r\nHost: \(hostForHeader):\(targetPort)\r\n"
         if !username.isEmpty {
             let creds = Data("\(username):\(password)".utf8).base64EncodedString()
             req += "Proxy-Authorization: Basic \(creds)\r\n"
@@ -229,6 +252,14 @@ private final class HTTPConnectClientHandler: ChannelInboundHandler, RemovableCh
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         var incoming = unwrapInboundIn(data)
+        if buffer.readableBytes + incoming.readableBytes > Self.maxHandshakeBufferBytes {
+            if !completed {
+                completed = true
+                promise.fail(OutboundProxyError.handshakeFailed("Proxy response header exceeded maximum size."))
+            }
+            context.close(promise: nil)
+            return
+        }
         buffer.writeBuffer(&incoming)
         guard !completed,
               let text = buffer.getString(at: buffer.readerIndex, length: buffer.readableBytes),
@@ -303,8 +334,14 @@ private final class SOCKS5ClientHandler: ChannelInboundHandler, RemovableChannel
         context.writeAndFlush(wrapOutboundOut(out), promise: nil)
     }
 
+    private static let maxHandshakeBufferBytes = 8_192
+
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         var incoming = unwrapInboundIn(data)
+        if buffer.readableBytes + incoming.readableBytes > Self.maxHandshakeBufferBytes {
+            failAndClose(context: context, reason: "SOCKS5 proxy handshake exceeded maximum size.")
+            return
+        }
         buffer.writeBuffer(&incoming)
 
         switch step {

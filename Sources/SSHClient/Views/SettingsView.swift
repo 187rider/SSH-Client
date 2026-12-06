@@ -84,6 +84,10 @@ struct SettingsView: View {
     @State private var backupSnapshots: [BackupSnapshotItem] = []
     @State private var selectedSnapshot: BackupSnapshotItem? = nil
     @State private var statusBanner: String? = nil
+    @State private var revealedRecoveryKey: String? = nil
+    @State private var showImportRecoveryKeySheet = false
+    @State private var showExportBackupSheet = false
+    @State private var pendingRestoreUnlock: PendingRestoreUnlock? = nil
 
     // Shell snippets
     @State private var showAddSnippetSheet = false
@@ -181,7 +185,7 @@ struct SettingsView: View {
                     .help("Toggle Sidebar")
 
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("Settings — SSHClient")
+                        Text("Settings — SSH Client")
                             .font(.headline)
                         Text(selectedCategory.rawValue)
                             .font(.caption)
@@ -238,6 +242,20 @@ struct SettingsView: View {
         .onChange(of: store.data.settings) { _, newSettings in
             workspace.applySettingsToAllSessions(newSettings)
         }
+        .onChange(of: lockService.isLocked) { _, locked in
+            if locked {
+                showAddKeychainEntrySheet = false
+                editingKeychainEntry = nil
+                showKeyGeneratorSheet = false
+                showLogAnalysisSheet = false
+                showAddSnippetSheet = false
+                editingSnippet = nil
+                revealedRecoveryKey = nil
+                showImportRecoveryKeySheet = false
+                showExportBackupSheet = false
+                pendingRestoreUnlock = nil
+            }
+        }
         .sheet(isPresented: $showAddKeychainEntrySheet) {
             KeychainEntryEditorSheet(existingEntry: nil)
         }
@@ -255,6 +273,23 @@ struct SettingsView: View {
         }
         .sheet(item: $editingSnippet) { snippet in
             ShellSnippetEditorSheet(existing: snippet)
+        }
+        .sheet(isPresented: $showExportBackupSheet) {
+            EncryptedBackupExportSheet { msg in
+                statusBanner = msg
+            }
+        }
+        .sheet(isPresented: $showImportRecoveryKeySheet) {
+            RecoveryKeyImportSheet { msg in
+                revealedRecoveryKey = nil
+                statusBanner = msg
+            }
+        }
+        .sheet(item: $pendingRestoreUnlock) { req in
+            BackupUnlockRestoreSheet(request: req) { msg in
+                workspace.applySettingsToAllSessions(store.data.settings)
+                statusBanner = msg
+            }
         }
     }
 
@@ -309,7 +344,9 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                     Text("No Keychain Credentials")
                         .font(.headline)
-                    Text("Store reusable passwords or SSH keys protected by Touch ID or your macOS password.")
+                    Text(KeychainService.shared.isUsingDataProtectionKeychain
+                         ? "Store reusable passwords and SSH keys in macOS Data Protection Keychain with user-presence protection."
+                         : "Store reusable passwords and SSH keys in your macOS Login Keychain, gated by App Lock and authentication prompts.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -371,8 +408,12 @@ struct SettingsView: View {
             }
 
             groupedCard {
-                row("Require Touch ID / Password on Launch") {
+                row("Require Lock on Launch") {
                     Toggle("", isOn: $store.data.settings.requireBiometricLock).labelsHidden()
+                }
+                cardDivider
+                row("Touch ID Only (Disallow Password Fallback)") {
+                    Toggle("", isOn: $store.data.settings.biometricsOnlyLock).labelsHidden()
                 }
                 cardDivider
                 row("Auto-Lock After Inactivity") {
@@ -494,7 +535,7 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 4. Backup (Local Only)
+    // MARK: - 4. Backup (Local Only, AES-256-GCM Encrypted)
 
     private var backupCategory: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -503,21 +544,88 @@ struct SettingsView: View {
                     Button {
                         createLocalSnapshot()
                     } label: {
-                        Label("Create Local Snapshot", systemImage: "externaldrive.fill")
+                        Label("Create Encrypted Snapshot", systemImage: "lock.shield.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(AppPalette.accent)
+                    .controlSize(.small)
+                    Spacer()
+                    Button("Export Encrypted Backup…") {
+                        showExportBackupSheet = true
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    Spacer()
-                    Button("Export JSON…") { exportBackup() }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
 
                 cardDivider
 
+                infoRow("Encryption", value: "AES-256-GCM Binary Envelope (.sshcbak)")
+
+                cardDivider
+
                 infoRow("Backups Folder", value: BackupSnapshotService.localBackupsDirectory().path)
+            }
+
+            Text("Portable Device Recovery Key")
+                .font(.subheadline.bold())
+                .foregroundStyle(.secondary)
+            groupedCard {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Local snapshots are encrypted automatically with this Mac's Keychain Recovery Key. Save this key to restore your encrypted backups on another Mac.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    if let keyId = BackupCryptoService.currentRecoveryKeyIdHex() {
+                        Text("Active Key ID: \(keyId)")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if let revealedRecoveryKey {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(revealedRecoveryKey)
+                                .font(.system(size: 11, design: .monospaced))
+                                .textSelection(.enabled)
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.black.opacity(scheme == .dark ? 0.28 : 0.06))
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                            HStack(spacing: 8) {
+                                Button("Copy Recovery Key") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(revealedRecoveryKey, forType: .string)
+                                    statusBanner = "Recovery Key copied to clipboard."
+                                }
+                                .controlSize(.small)
+
+                                Button("Hide") {
+                                    self.revealedRecoveryKey = nil
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            revealRecoveryKeyWithAuth()
+                        } label: {
+                            Label(revealedRecoveryKey == nil ? "Reveal Recovery Key" : "Re-authenticate", systemImage: "key.fill")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("Import Recovery Key…") {
+                            showImportRecoveryKeySheet = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(14)
             }
 
             if let statusBanner {
@@ -550,7 +658,7 @@ struct SettingsView: View {
                 if backupSnapshots.isEmpty {
                     HStack {
                         Spacer()
-                        Text("No local snapshots yet. Create one in Backup or restore a local JSON file below.")
+                        Text("No local snapshots yet. Create an encrypted snapshot in Backup or restore a local .sshcbak file below.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -563,9 +671,19 @@ struct SettingsView: View {
                         Button {
                             selectedSnapshot = item
                         } label: {
-                            HStack {
+                            HStack(spacing: 8) {
+                                Image(systemName: item.isEncrypted ? "lock.fill" : "doc.text")
+                                    .font(.caption)
+                                    .foregroundStyle(item.isEncrypted ? AppPalette.accent : .secondary)
                                 Text(item.date.formatted(date: .abbreviated, time: .standard))
                                     .font(.callout)
+                                Text(item.isEncrypted ? "Encrypted" : "Legacy JSON")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.secondary.opacity(0.14))
+                                    .clipShape(Capsule())
                                 Spacer()
                                 Text(ByteCountFormatter.string(fromByteCount: item.sizeBytes, countStyle: .file))
                                     .font(.caption)
@@ -1261,7 +1379,7 @@ struct SettingsView: View {
                     }
                 }
 
-                Text("Welcome to SSHClient")
+                Text("Welcome to SSH Client")
                     .font(.title2.bold())
                 Text("Version 1.0 (Native macOS)")
                     .font(.caption)
@@ -1479,21 +1597,53 @@ struct SettingsView: View {
         backupSnapshots = BackupSnapshotService.listLocalBackups()
     }
 
+    private func revealRecoveryKeyWithAuth() {
+        Task {
+            let res = await lockService.authenticate(reason: "Reveal Backup Recovery Key")
+            if res.success {
+                do {
+                    revealedRecoveryKey = try BackupCryptoService.loadRecoveryKeyFormatted()
+                    statusBanner = nil
+                } catch {
+                    statusBanner = error.localizedDescription
+                }
+            } else if let msg = res.errorMessage {
+                statusBanner = msg
+            }
+        }
+    }
+
     private func createLocalSnapshot() {
         do {
             let item = try BackupSnapshotService.createLocalBackup(store: store)
             refreshSnapshots()
-            statusBanner = "Saved local snapshot (\(item.url.lastPathComponent))."
+            statusBanner = "Saved encrypted snapshot (\(item.url.lastPathComponent))."
         } catch {
             statusBanner = error.localizedDescription
         }
     }
 
     private func restoreSnapshot(_ item: BackupSnapshotItem) {
+        attemptRestore(from: item.url, label: "snapshot from \(item.date.formatted(date: .abbreviated, time: .shortened))")
+    }
+
+    private func attemptRestore(from url: URL, label: String) {
         do {
-            try store.importBackup(from: item.url)
+            try store.importBackup(from: url)
             workspace.applySettingsToAllSessions(store.data.settings)
-            statusBanner = "Restored snapshot from \(item.date.formatted(date: .abbreviated, time: .shortened))."
+            statusBanner = "Restored \(label)."
+        } catch BackupCryptoError.needsRecoveryKey(let expectedKeyIdHex) {
+            pendingRestoreUnlock = PendingRestoreUnlock(
+                url: url,
+                mode: .recoveryKey,
+                expectedKeyIdHex: expectedKeyIdHex
+            )
+        } catch BackupCryptoError.needsPassphrase {
+            pendingRestoreUnlock = PendingRestoreUnlock(
+                url: url,
+                mode: .passphrase,
+                expectedKeyIdHex: nil
+            )
         } catch {
             statusBanner = "Restore failed: \(error.localizedDescription)"
         }
@@ -1520,36 +1670,20 @@ struct SettingsView: View {
         }
     }
 
-    private func exportBackup() {
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.json]
-        panel.nameFieldStringValue = "SSHClient-Backup.json"
-        if panel.runModal() == .OK, let url = panel.url {
-            do {
-                try store.exportBackup(to: url)
-                statusBanner = "Backup exported to \(url.lastPathComponent)."
-            } catch {
-                statusBanner = "Export failed: \(error.localizedDescription)"
-            }
-        }
-    }
-
     private func importBackup() {
-        let panel = NSSaveOpenBackupPanel()
-        if let url = panel {
-            do {
-                try store.importBackup(from: url)
-                workspace.applySettingsToAllSessions(store.data.settings)
-                statusBanner = "Backup restored from \(url.lastPathComponent)."
-            } catch {
-                statusBanner = "Restore failed: \(error.localizedDescription)"
-            }
+        if let url = NSSaveOpenBackupPanel() {
+            attemptRestore(from: url, label: url.lastPathComponent)
         }
     }
 
     private func NSSaveOpenBackupPanel() -> URL? {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.json]
+        var types: [UTType] = [.json]
+        if let bakType = UTType(filenameExtension: "sshcbak") {
+            types.insert(bakType, at: 0)
+        }
+        panel.allowedContentTypes = types
+        panel.allowsOtherFileTypes = true
         panel.canChooseFiles = true
         return panel.runModal() == .OK ? panel.url : nil
     }
@@ -2170,13 +2304,231 @@ struct KeychainEntryEditorSheet: View {
             let privToSave = authKind == .publicKey ? normPriv : nil
             let passToSave = (authKind == .publicKey && !passphrase.isEmpty) ? passphrase : nil
 
+            let saved: Bool
             if existingEntry == nil {
-                store.addKeychainEntry(entry, password: pwToSave, privateKey: privToSave, passphrase: passToSave)
+                saved = store.addKeychainEntry(entry, password: pwToSave, privateKey: privToSave, passphrase: passToSave)
             } else {
-                store.updateKeychainEntry(entry, password: pwToSave, privateKey: privToSave, passphrase: passToSave)
+                saved = store.updateKeychainEntry(entry, password: pwToSave, privateKey: privToSave, passphrase: passToSave)
+            }
+            guard saved else {
+                errorMessage = "Could not save credentials to Keychain (app may be locked)."
+                isSaving = false
+                return
             }
             onSaved?(entry)
             dismiss()
         }
+    }
+}
+
+
+// MARK: - Encrypted Backup Sheets (Export / Recovery Key Import / Cross-Device Unlock)
+
+private struct PendingRestoreUnlock: Identifiable {
+    let id = UUID()
+    let url: URL
+    let mode: BackupEncryptionMode
+    let expectedKeyIdHex: String?
+}
+
+private struct EncryptedBackupExportSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject var store: AppStore
+    @Environment(\.colorScheme) private var scheme
+
+    let onComplete: (String) -> Void
+
+    @State private var usePassphrase = true
+    @State private var passphrase = ""
+    @State private var confirmPassphrase = ""
+    @State private var errorMessage: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Export Encrypted Backup")
+                .font(.title3.bold())
+
+            Text("Backups are encrypted as an opaque AES-256-GCM binary archive (.sshcbak) with zero readable structure on disk.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Picker("Protection", selection: $usePassphrase) {
+                Text("Passphrase (portable to any Mac)").tag(true)
+                Text("Device Recovery Key (automatic on this Mac)").tag(false)
+            }
+            .pickerStyle(.radioGroup)
+
+            if usePassphrase {
+                VStack(alignment: .leading, spacing: 8) {
+                    SecureField("Passphrase (min 8 characters)", text: $passphrase)
+                        .textFieldStyle(.roundedBorder)
+                    SecureField("Confirm Passphrase", text: $confirmPassphrase)
+                        .textFieldStyle(.roundedBorder)
+                }
+            } else {
+                Text("Uses this Mac's Keychain Recovery Key. To restore on another Mac, copy your Recovery Key from Settings → Backup.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let errorMessage {
+                Text(errorMessage).font(.caption).foregroundStyle(.red)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Export…") { performExport() }
+                    .buttonStyle(.borderedProminent)
+                    .tint(AppPalette.accent)
+            }
+        }
+        .padding(18)
+        .frame(width: 460)
+        .background(AppPalette.canvas(scheme))
+    }
+
+    private func performExport() {
+        errorMessage = nil
+        if usePassphrase {
+            guard passphrase.count >= 8 else {
+                errorMessage = "Passphrase must be at least 8 characters."
+                return
+            }
+            guard passphrase == confirmPassphrase else {
+                errorMessage = "Passphrases do not match."
+                return
+            }
+        }
+
+        let panel = NSSavePanel()
+        if let bakType = UTType(filenameExtension: "sshcbak") {
+            panel.allowedContentTypes = [bakType]
+        }
+        panel.nameFieldStringValue = "SSHClient-Backup.sshcbak"
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try store.exportBackup(to: url, passphrase: usePassphrase ? passphrase : nil)
+                onComplete("Encrypted backup exported to \(url.lastPathComponent).")
+                dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct RecoveryKeyImportSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+
+    let onImported: (String) -> Void
+
+    @State private var keyInput = ""
+    @State private var errorMessage: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Import Device Recovery Key")
+                .font(.title3.bold())
+
+            Text("Paste the 64-character Recovery Key from another Mac to replace this device's active Backup Recovery Key in Keychain.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            TextField("XXXXXXXX-XXXXXXXX-…", text: $keyInput)
+                .font(.system(.callout, design: .monospaced))
+                .textFieldStyle(.roundedBorder)
+
+            if let errorMessage {
+                Text(errorMessage).font(.caption).foregroundStyle(.red)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save to Keychain") {
+                    errorMessage = nil
+                    do {
+                        _ = try BackupCryptoService.importRecoveryKey(keyInput)
+                        onImported("Imported Backup Recovery Key into Keychain.")
+                        dismiss()
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AppPalette.accent)
+                .disabled(keyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(18)
+        .frame(width: 480)
+        .background(AppPalette.canvas(scheme))
+    }
+}
+
+private struct BackupUnlockRestoreSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject var store: AppStore
+    @Environment(\.colorScheme) private var scheme
+
+    let request: PendingRestoreUnlock
+    let onRestored: (String) -> Void
+
+    @State private var secretInput = ""
+    @State private var saveKeyToKeychain = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(request.mode == .passphrase ? "Enter Backup Passphrase" : "Enter Backup Recovery Key")
+                .font(.title3.bold())
+
+            if request.mode == .passphrase {
+                Text("Enter the passphrase used when exporting \(request.url.lastPathComponent).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                SecureField("Backup Passphrase", text: $secretInput)
+                    .textFieldStyle(.roundedBorder)
+            } else {
+                Text("This backup (\(request.url.lastPathComponent)) was encrypted on another device (Key ID: \(request.expectedKeyIdHex ?? "unknown")). Enter its Recovery Key to decrypt.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("XXXXXXXX-XXXXXXXX-…", text: $secretInput)
+                    .font(.system(.callout, design: .monospaced))
+                    .textFieldStyle(.roundedBorder)
+                Toggle("Save this Recovery Key as this Mac's active key", isOn: $saveKeyToKeychain)
+                    .font(.caption)
+            }
+
+            if let errorMessage {
+                Text(errorMessage).font(.caption).foregroundStyle(.red)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Decrypt & Restore") {
+                    errorMessage = nil
+                    do {
+                        try store.importBackup(from: request.url, secret: secretInput)
+                        if request.mode == .recoveryKey && saveKeyToKeychain {
+                            _ = try? BackupCryptoService.importRecoveryKey(secretInput)
+                        }
+                        onRestored("Decrypted and restored \(request.url.lastPathComponent).")
+                        dismiss()
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AppPalette.accent)
+                .disabled(secretInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(18)
+        .frame(width: 480)
+        .background(AppPalette.canvas(scheme))
     }
 }

@@ -105,6 +105,10 @@ final class DockerController: ObservableObject, Identifiable {
     }
 
     nonisolated private func refreshNow() async {
+        guard !SecurityLockService.isCurrentlyLocked else {
+            await MainActor.run { self.isLoading = false }
+            return
+        }
         guard let client = sshClient else { return }
         let bin = host.containerRuntime.rawValue
         let cmd = """
@@ -135,13 +139,31 @@ final class DockerController: ObservableObject, Identifiable {
         }
     }
 
+    private static let allowedActions: Set<String> = ["start", "stop", "restart", "rm -f"]
+
+    /// Single centralized builder for container shell commands so no view can interpolate raw container IDs.
+    nonisolated static func execCommand(runtime: ContainerRuntime, containerId: String) -> String? {
+        guard ShellQuoting.isSafeDockerIdentifier(containerId) else { return nil }
+        return "\(runtime.rawValue) exec -it \(ShellQuoting.quote(containerId)) sh"
+    }
+
     func performAction(_ action: String, containerId: String) {
+        guard !SecurityLockService.isCurrentlyLocked else {
+            errorMessage = "SSH Client is locked."
+            return
+        }
+        guard Self.allowedActions.contains(action),
+              ShellQuoting.isSafeDockerIdentifier(containerId) else {
+            errorMessage = "Rejected unsafe container action or identifier."
+            return
+        }
         isLoading = true
         let bin = host.containerRuntime.rawValue
+        let quotedId = ShellQuoting.quote(containerId)
         Task.detached { [weak self] in
-            guard let self, let client = self.sshClient else { return }
+            guard let self, !SecurityLockService.isCurrentlyLocked, let client = self.sshClient else { return }
             do {
-                _ = try await client.executeCommand("\(bin) \(action) \(containerId)")
+                _ = try await client.executeCommand("\(bin) \(action) \(quotedId)")
                 await self.refreshNow()
             } catch {
                 await MainActor.run {
@@ -153,13 +175,22 @@ final class DockerController: ObservableObject, Identifiable {
     }
 
     func fetchLogs(for container: DockerContainer) {
+        guard !SecurityLockService.isCurrentlyLocked else {
+            errorMessage = "SSH Client is locked."
+            return
+        }
+        guard ShellQuoting.isSafeDockerIdentifier(container.id) else {
+            errorMessage = "Rejected unsafe container identifier."
+            return
+        }
         logsTitle = "Logs · \(container.name)"
         logsText = "Loading logs…"
         let bin = host.containerRuntime.rawValue
+        let quotedId = ShellQuoting.quote(container.id)
         Task.detached { [weak self] in
-            guard let client = self?.sshClient else { return }
+            guard !SecurityLockService.isCurrentlyLocked, let client = self?.sshClient else { return }
             do {
-                let buf = try await client.executeCommand("\(bin) logs --tail 250 \(container.id) 2>&1")
+                let buf = try await client.executeCommand("\(bin) logs --tail 250 \(quotedId) 2>&1")
                 let text = String(buffer: buf)
                 await MainActor.run {
                     self?.logsText = text.isEmpty ? "(No log output)" : text
@@ -173,13 +204,22 @@ final class DockerController: ObservableObject, Identifiable {
     }
 
     func inspectContainer(_ container: DockerContainer) {
+        guard !SecurityLockService.isCurrentlyLocked else {
+            errorMessage = "SSH Client is locked."
+            return
+        }
+        guard ShellQuoting.isSafeDockerIdentifier(container.id) else {
+            errorMessage = "Rejected unsafe container identifier."
+            return
+        }
         logsTitle = "Inspect · \(container.name)"
         logsText = "Inspecting…"
         let bin = host.containerRuntime.rawValue
+        let quotedId = ShellQuoting.quote(container.id)
         Task.detached { [weak self] in
-            guard let client = self?.sshClient else { return }
+            guard !SecurityLockService.isCurrentlyLocked, let client = self?.sshClient else { return }
             do {
-                let buf = try await client.executeCommand("\(bin) inspect \(container.id) 2>&1")
+                let buf = try await client.executeCommand("\(bin) inspect \(quotedId) 2>&1")
                 let text = String(buffer: buf)
                 await MainActor.run {
                     self?.logsText = text
@@ -206,9 +246,13 @@ final class DockerController: ObservableObject, Identifiable {
                 if errorLine == nil { errorLine = trimmed }
                 continue
             }
+            guard let rawId = obj["ID"] as? String,
+                  ShellQuoting.isSafeDockerIdentifier(rawId) else {
+                continue
+            }
             containers.append(
                 DockerContainer(
-                    id: obj["ID"] as? String ?? UUID().uuidString,
+                    id: rawId,
                     name: obj["Names"] as? String ?? "container",
                     image: obj["Image"] as? String ?? "",
                     status: obj["Status"] as? String ?? "",

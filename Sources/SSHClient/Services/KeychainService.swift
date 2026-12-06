@@ -1,24 +1,86 @@
+import Darwin
 import Foundation
 import Security
 
 final class KeychainService: @unchecked Sendable {
     static let shared = KeychainService()
 
-    private let serviceName = "com.damdin.sshclient"
+    private let serviceName = "com.187rider.ssh-client"
+    private let legacyServiceName = "com.damdin.sshclient"
     private let lock = NSLock()
-    private let fallbackURL: URL
+    private let legacyFallbackURL: URL
+
+    /// Signing access group (if present in embedded entitlements), enabling Data Protection Keychain + SecAccessControl.
+    private let accessGroup: String?
+    private let supportsDataProtectionKeychain: Bool
+    private let canEnforceUserPresenceACL: Bool
 
     private init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
         let dir = appSupport.appendingPathComponent("SSHClient", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        self.fallbackURL = dir.appendingPathComponent("secrets.json")
+        self.legacyFallbackURL = dir.appendingPathComponent("secrets.json")
+
+        let detectedGroup = Self.detectKeychainAccessGroup()
+        self.accessGroup = detectedGroup
+        self.supportsDataProtectionKeychain = (detectedGroup != nil)
+        self.canEnforceUserPresenceACL = (detectedGroup != nil) && Self.probeUserPresenceACL()
+    }
+
+    var isUsingDataProtectionKeychain: Bool {
+        supportsDataProtectionKeychain && canEnforceUserPresenceACL
+    }
+
+    // MARK: - Legacy Plaintext Vault Migration & Removal
+
+    /// Migrates any secrets previously written to the legacy `secrets.json` file into macOS Keychain.
+    /// Only overwrites and deletes `secrets.json` if decoding and *every* Keychain write succeed;
+    /// on any error, leaves the file intact and logs the failure so credentials are never lost.
+    func migrateAndPurgeLegacyPlaintextVault() {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: legacyFallbackURL.path) else { return }
+
+        let dict: [String: String]
+        do {
+            let data = try Data(contentsOf: legacyFallbackURL)
+            if data.isEmpty {
+                dict = [:]
+            } else {
+                dict = try JSONDecoder().decode([String: String].self, from: data)
+            }
+        } catch {
+            logKeychainError("Aborted legacy secrets.json migration (read/decode failed): \(error.localizedDescription)")
+            return
+        }
+
+        var failedAccounts: [String] = []
+        for (account, secret) in dict where !secret.isEmpty {
+            if !writeKeychainItemLocked(secret: secret, account: account) {
+                failedAccounts.append(account)
+            }
+        }
+
+        guard failedAccounts.isEmpty else {
+            logKeychainError("Aborted legacy secrets.json purge: \(failedAccounts.count) credential(s) failed Keychain migration.")
+            return
+        }
+
+        // Safely zero-overwrite without following symlinks, then delete.
+        Self.zeroOverwriteNoFollow(path: legacyFallbackURL.path)
+        do {
+            try fm.removeItem(at: legacyFallbackURL)
+        } catch {
+            logKeychainError("Migrated legacy secrets to Keychain, but failed to delete secrets.json: \(error.localizedDescription)")
+        }
     }
 
     // MARK: - Convenience Keys
 
-    func saveHostPassword(_ password: String, for hostId: UUID) {
+    @discardableResult
+    func saveHostPassword(_ password: String, for hostId: UUID) -> Bool {
         save(secret: password, account: "host-password-\(hostId.uuidString)")
     }
 
@@ -38,22 +100,25 @@ final class KeychainService: @unchecked Sendable {
         delete(account: "host-inline-pass-\(hostId.uuidString)")
     }
 
-    func saveHostInlineKey(privateKey: String, publicKey: String, passphrase: String?, for hostId: UUID) {
+    @discardableResult
+    func saveHostInlineKey(privateKey: String, publicKey: String, passphrase: String?, for hostId: UUID) -> Bool {
+        var ok = true
         if privateKey.isEmpty {
             delete(account: "host-inline-priv-\(hostId.uuidString)")
         } else {
-            save(secret: privateKey, account: "host-inline-priv-\(hostId.uuidString)")
+            ok = save(secret: privateKey, account: "host-inline-priv-\(hostId.uuidString)") && ok
         }
         if publicKey.isEmpty {
             delete(account: "host-inline-pub-\(hostId.uuidString)")
         } else {
-            save(secret: publicKey, account: "host-inline-pub-\(hostId.uuidString)")
+            ok = save(secret: publicKey, account: "host-inline-pub-\(hostId.uuidString)") && ok
         }
         if let passphrase, !passphrase.isEmpty {
-            save(secret: passphrase, account: "host-inline-pass-\(hostId.uuidString)")
+            ok = save(secret: passphrase, account: "host-inline-pass-\(hostId.uuidString)") && ok
         } else {
             delete(account: "host-inline-pass-\(hostId.uuidString)")
         }
+        return ok
     }
 
     func loadHostInlineKey(for hostId: UUID) -> (privateKey: String, publicKey: String, passphrase: String?)? {
@@ -65,11 +130,13 @@ final class KeychainService: @unchecked Sendable {
         return (priv, pub, pass)
     }
 
-    func saveProxyPassword(_ password: String, key: String) {
+    @discardableResult
+    func saveProxyPassword(_ password: String, key: String) -> Bool {
         if password.isEmpty {
             delete(account: "proxy-password-\(key)")
+            return true
         } else {
-            save(secret: password, account: "proxy-password-\(key)")
+            return save(secret: password, account: "proxy-password-\(key)")
         }
     }
 
@@ -77,13 +144,15 @@ final class KeychainService: @unchecked Sendable {
         load(account: "proxy-password-\(key)")
     }
 
-    func savePrivateKey(_ pem: String, passphrase: String?, for keyId: UUID) {
-        save(secret: pem, account: "ssh-key-\(keyId.uuidString)")
+    @discardableResult
+    func savePrivateKey(_ pem: String, passphrase: String?, for keyId: UUID) -> Bool {
+        var ok = save(secret: pem, account: "ssh-key-\(keyId.uuidString)")
         if let passphrase, !passphrase.isEmpty {
-            save(secret: passphrase, account: "ssh-key-pass-\(keyId.uuidString)")
+            ok = save(secret: passphrase, account: "ssh-key-pass-\(keyId.uuidString)") && ok
         } else {
             delete(account: "ssh-key-pass-\(keyId.uuidString)")
         }
+        return ok
     }
 
     func loadPrivateKey(for keyId: UUID) -> (privateKey: String, passphrase: String?)? {
@@ -99,34 +168,37 @@ final class KeychainService: @unchecked Sendable {
 
     // MARK: - Keychain Vault Entry Secrets
 
+    @discardableResult
     func saveKeychainEntrySecrets(
         password: String?,
         privateKey: String?,
         publicKey: String?,
         passphrase: String?,
         for entryId: UUID
-    ) {
+    ) -> Bool {
         let id = entryId.uuidString
+        var ok = true
         if let password, !password.isEmpty {
-            save(secret: password, account: "kc-pass-\(id)")
+            ok = save(secret: password, account: "kc-pass-\(id)") && ok
         } else {
             delete(account: "kc-pass-\(id)")
         }
         if let privateKey, !privateKey.isEmpty {
-            save(secret: privateKey, account: "kc-priv-\(id)")
+            ok = save(secret: privateKey, account: "kc-priv-\(id)") && ok
         } else {
             delete(account: "kc-priv-\(id)")
         }
         if let publicKey, !publicKey.isEmpty {
-            save(secret: publicKey, account: "kc-pub-\(id)")
+            ok = save(secret: publicKey, account: "kc-pub-\(id)") && ok
         } else {
             delete(account: "kc-pub-\(id)")
         }
         if let passphrase, !passphrase.isEmpty {
-            save(secret: passphrase, account: "kc-passphrase-\(id)")
+            ok = save(secret: passphrase, account: "kc-passphrase-\(id)") && ok
         } else {
             delete(account: "kc-passphrase-\(id)")
         }
+        return ok
     }
 
     func loadKeychainEntrySecrets(
@@ -149,94 +221,219 @@ final class KeychainService: @unchecked Sendable {
         delete(account: "kc-passphrase-\(id)")
     }
 
-    // MARK: - Core Storage (0600 local vault mirrored with Keychain)
+    // MARK: - Core Keychain Storage (No Plaintext Disk Mirror)
 
-    func save(secret: String, account: String) {
+    @discardableResult
+    func save(secret: String, account: String) -> Bool {
+        guard !SecurityLockService.isCurrentlyLocked else {
+            logKeychainError("Blocked Keychain write for \(account) while app is locked.")
+            return false
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return writeKeychainItemLocked(secret: secret, account: account)
+    }
+
+    func load(account: String) -> String? {
+        guard !SecurityLockService.isCurrentlyLocked else {
+            return nil
+        }
         lock.lock()
         defer { lock.unlock() }
 
-        // Always persist in the 0600 local secrets vault so ad-hoc rebuilds never lose credentials.
-        saveFallback(secret: secret, account: account)
+        if supportsDataProtectionKeychain {
+            if let val = readKeychainItemLocked(account: account, service: serviceName, dataProtection: true) {
+                return val
+            }
+            if let val = readKeychainItemLocked(account: account, service: serviceName, dataProtection: false) {
+                return val
+            }
+            return readKeychainItemLocked(account: account, service: legacyServiceName, dataProtection: false)
+        }
+        return readKeychainItemLocked(account: account, service: serviceName, dataProtection: false)
+            ?? readKeychainItemLocked(account: account, service: legacyServiceName, dataProtection: false)
+    }
 
+    func delete(account: String) {
+        guard !SecurityLockService.isCurrentlyLocked else { return }
+        lock.lock()
+        defer { lock.unlock() }
+
+        if supportsDataProtectionKeychain {
+            var dpQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: serviceName,
+                kSecAttrAccount as String: account,
+                kSecUseDataProtectionKeychain as String: true,
+            ]
+            if let accessGroup {
+                dpQuery[kSecAttrAccessGroup as String] = accessGroup
+            }
+            SecItemDelete(dpQuery as CFDictionary)
+        }
+
+        for svc in [serviceName, legacyServiceName] {
+            let legacyQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: svc,
+                kSecAttrAccount as String: account,
+            ]
+            SecItemDelete(legacyQuery as CFDictionary)
+        }
+    }
+
+    // MARK: - Internal Helpers
+
+    private func writeKeychainItemLocked(secret: String, account: String) -> Bool {
         let data = Data(secret.utf8)
+
+        if supportsDataProtectionKeychain {
+            var cfError: Unmanaged<CFError>?
+            guard let acl = SecAccessControlCreateWithFlags(
+                kCFAllocatorDefault,
+                kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
+                .userPresence,
+                &cfError
+            ) else {
+                let errText = cfError?.takeRetainedValue().localizedDescription ?? "unknown error"
+                logKeychainError("Failed to create SecAccessControl for \(account): \(errText)")
+                return false
+            }
+
+            var baseQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: serviceName,
+                kSecAttrAccount as String: account,
+                kSecUseDataProtectionKeychain as String: true,
+            ]
+            if let accessGroup {
+                baseQuery[kSecAttrAccessGroup as String] = accessGroup
+            }
+            SecItemDelete(baseQuery as CFDictionary)
+
+            var addQuery = baseQuery
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessControl as String] = acl
+
+            let status = SecItemAdd(addQuery as CFDictionary, nil)
+            if status == errSecSuccess {
+                let legacyDel: [String: Any] = [
+                    kSecClass as String: kSecClassGenericPassword,
+                    kSecAttrService as String: serviceName,
+                    kSecAttrAccount as String: account,
+                ]
+                SecItemDelete(legacyDel as CFDictionary)
+                return true
+            }
+            logKeychainError("Data Protection Keychain save failed for \(account) (OSStatus \(status)).")
+            return false
+        }
+
+        // Standard macOS Login Keychain path (for non-entitled / ad-hoc local builds).
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
             kSecAttrAccount as String: account,
         ]
         SecItemDelete(query as CFDictionary)
+
         var addQuery = query
         addQuery[kSecValueData as String] = data
-        _ = SecItemAdd(addQuery as CFDictionary, nil)
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        if status != errSecSuccess {
+            logKeychainError("Keychain save failed for \(account) (OSStatus \(status)).")
+            return false
+        }
+        return true
     }
 
-    func load(account: String) -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-
-        if let cached = loadFallback(account: account) {
-            return cached
-        }
-
-        let query: [String: Any] = [
+    private func readKeychainItemLocked(account: String, service: String, dataProtection: Bool) -> String? {
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: serviceName,
+            kSecAttrService as String: service,
             kSecAttrAccount as String: account,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
+        if dataProtection {
+            query[kSecUseDataProtectionKeychain as String] = true
+            if let accessGroup {
+                query[kSecAttrAccessGroup as String] = accessGroup
+            }
+        }
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecSuccess, let data = result as? Data, let str = String(data: data, encoding: .utf8) {
-            saveFallback(secret: str, account: account)
             return str
+        }
+        if status == errSecUserCanceled || status == errSecAuthFailed {
+            logKeychainError("Keychain read denied for \(account) (OSStatus \(status)).")
         }
         return nil
     }
 
-    func delete(account: String) {
-        lock.lock()
-        defer { lock.unlock() }
-
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: account,
-        ]
-        SecItemDelete(query as CFDictionary)
-        removeFallback(account: account)
-    }
-
-    // MARK: - Fallback JSON (chmod 0600)
-
-    private func readFallbackDict() -> [String: String] {
-        guard let data = try? Data(contentsOf: fallbackURL),
-              let dict = try? JSONDecoder().decode([String: String].self, from: data) else {
-            return [:]
+    private func logKeychainError(_ message: String) {
+        Task { @MainActor in
+            SSHTraceLogService.shared.log(.error, message)
         }
-        return dict
     }
 
-    private func writeFallbackDict(_ dict: [String: String]) {
-        guard let data = try? JSONEncoder().encode(dict) else { return }
-        try? data.write(to: fallbackURL, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fallbackURL.path)
-    }
-
-    private func saveFallback(secret: String, account: String) {
-        var dict = readFallbackDict()
-        dict[account] = secret
-        writeFallbackDict(dict)
-    }
-
-    private func loadFallback(account: String) -> String? {
-        readFallbackDict()[account]
-    }
-
-    private func removeFallback(account: String) {
-        var dict = readFallbackDict()
-        if dict.removeValue(forKey: account) != nil {
-            writeFallbackDict(dict)
+    private static func zeroOverwriteNoFollow(path: String) {
+        let fd = Darwin.open(path, O_WRONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0 else {
+            return
         }
+        var remaining = Int(st.st_size)
+        let chunk = [UInt8](repeating: 0, count: min(remaining, 4096))
+        _ = Darwin.lseek(fd, 0, SEEK_SET)
+        chunk.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            while remaining > 0 {
+                let toWrite = min(remaining, rawBuf.count)
+                let written = Darwin.write(fd, base, toWrite)
+                if written <= 0 { break }
+                remaining -= written
+            }
+        }
+    }
+
+    private static func probeUserPresenceACL() -> Bool {
+        var cfError: Unmanaged<CFError>?
+        let acl = SecAccessControlCreateWithFlags(
+            kCFAllocatorDefault,
+            kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
+            .userPresence,
+            &cfError
+        )
+        _ = cfError?.takeRetainedValue()
+        return acl != nil
+    }
+
+    private static func detectKeychainAccessGroup() -> String? {
+        var code: SecCode?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let secCode = code else {
+            return nil
+        }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(secCode, [], &staticCode) == errSecSuccess, let sCode = staticCode else {
+            return nil
+        }
+        var infoCF: CFDictionary?
+        guard SecCodeCopySigningInformation(sCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
+              let info = infoCF as? [String: Any],
+              let entitlements = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any] else {
+            return nil
+        }
+        if let groups = entitlements["keychain-access-groups"] as? [String], let first = groups.first, !first.isEmpty {
+            return first
+        }
+        if let appId = entitlements["com.apple.application-identifier"] as? String, !appId.isEmpty {
+            return appId
+        }
+        return nil
     }
 }

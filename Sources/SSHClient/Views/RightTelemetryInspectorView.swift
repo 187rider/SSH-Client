@@ -467,12 +467,16 @@ private struct InspectorDockerMiniView: View {
                         Spacer()
                         if c.isRunning {
                             Button {
-                                if let host {
-                                    workspace.openDesktopSession(
-                                        for: host,
-                                        initialCommand: "\(host.containerRuntime.rawValue) exec -it \(c.id) sh"
-                                    )
+                                guard !SecurityLockService.isCurrentlyLocked,
+                                      let host,
+                                      let cmd = DockerController.execCommand(runtime: host.containerRuntime, containerId: c.id) else {
+                                    controller.errorMessage = "Rejected unsafe container identifier or app is locked."
+                                    return
                                 }
+                                workspace.openDesktopSession(
+                                    for: host,
+                                    initialCommand: cmd
+                                )
                             } label: {
                                 Image(systemName: "terminal")
                                     .frame(width: 24, height: 24)

@@ -262,11 +262,24 @@ final class SFTPController: ObservableObject, Identifiable {
         sftpClient = nil
         sshClient = nil
         isConnected = false
+        cleanupExternalEditTempDir()
         Task {
             try? await sftp?.close()
             if shouldCloseClient {
                 try? await client?.close()
             }
+        }
+    }
+
+    private func cleanupExternalEditTempDir() {
+        if let prev = externalEditTempFile {
+            let parent = prev.localURL.deletingLastPathComponent()
+            if parent.lastPathComponent.hasPrefix("sshclient-edit-") {
+                SSHKeyService.wipeAndRemoveDirectory(parent)
+            } else {
+                try? FileManager.default.removeItem(at: prev.localURL)
+            }
+            externalEditTempFile = nil
         }
     }
 
@@ -375,7 +388,7 @@ final class SFTPController: ObservableObject, Identifiable {
     }
 
     nonisolated private func loadDirectory(at path: String) async throws {
-        guard let sftp = sftpClient else { return }
+        guard !SecurityLockService.isCurrentlyLocked, let sftp = sftpClient else { return }
         do {
             let parsed = try await fetchDirectoryEntries(at: path, sftp: sftp)
             await MainActor.run {
@@ -393,6 +406,7 @@ final class SFTPController: ObservableObject, Identifiable {
     // MARK: - File Operations
 
     func createDirectory(name: String) {
+        guard !SecurityLockService.isCurrentlyLocked else { return }
         let target = joinPath(currentPath, name)
         Task.detached { [weak self] in
             guard let self, let sftp = self.sftpClient else { return }
@@ -406,6 +420,7 @@ final class SFTPController: ObservableObject, Identifiable {
     }
 
     func createEmptyFile(name: String) {
+        guard !SecurityLockService.isCurrentlyLocked else { return }
         let target = joinPath(currentPath, name)
         Task.detached { [weak self] in
             guard let self, let sftp = self.sftpClient else { return }
@@ -419,6 +434,7 @@ final class SFTPController: ObservableObject, Identifiable {
     }
 
     func rename(entry: RemoteFileEntry, newName: String) {
+        guard !SecurityLockService.isCurrentlyLocked else { return }
         let parent = (entry.fullPath as NSString).deletingLastPathComponent
         let dest = joinPath(parent.isEmpty ? "/" : parent, newName)
         Task.detached { [weak self] in
@@ -433,6 +449,7 @@ final class SFTPController: ObservableObject, Identifiable {
     }
 
     func chmod(entry: RemoteFileEntry, octal: String) {
+        guard !SecurityLockService.isCurrentlyLocked else { return }
         guard let mode = UInt32(octal, radix: 8) else { return }
         Task.detached { [weak self] in
             guard let self, let sftp = self.sftpClient else { return }
@@ -448,17 +465,24 @@ final class SFTPController: ObservableObject, Identifiable {
     }
 
     func delete(entry: RemoteFileEntry, recursive: Bool = false) {
+        guard !SecurityLockService.isCurrentlyLocked else { return }
+        let trimmedPath = entry.fullPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dangerousPaths: Set<String> = ["", "/", ".", "..", "~", "~/"]
+        guard !dangerousPaths.contains(trimmedPath) else {
+            errorMessage = "Refused to delete protected path '\(trimmedPath)'."
+            return
+        }
         Task.detached { [weak self] in
             guard let self else { return }
             do {
                 if recursive && entry.isDirectory, let client = self.sshClient {
-                    let escaped = Self.shellQuote(entry.fullPath)
-                    _ = try await client.executeCommand("rm -rf \(escaped)")
+                    let escaped = Self.shellQuote(trimmedPath)
+                    _ = try await client.executeCommand("rm -rf -- \(escaped)")
                 } else if let sftp = self.sftpClient {
                     if entry.isDirectory {
-                        try await sftp.rmdir(at: entry.fullPath)
+                        try await sftp.rmdir(at: trimmedPath)
                     } else {
-                        try await sftp.remove(at: entry.fullPath)
+                        try await sftp.remove(at: trimmedPath)
                     }
                 }
                 try await self.loadDirectory(at: await MainActor.run { self.currentPath })
@@ -469,11 +493,13 @@ final class SFTPController: ObservableObject, Identifiable {
     }
 
     func compress(entry: RemoteFileEntry) {
+        guard !SecurityLockService.isCurrentlyLocked else { return }
         Task.detached { [weak self] in
             guard let self, let client = self.sshClient else { return }
             let parent = (entry.fullPath as NSString).deletingLastPathComponent
-            let archiveName = "\(entry.name).tar.gz"
-            let cmd = "cd \(Self.shellQuote(parent.isEmpty ? "/" : parent)) && tar -czf \(Self.shellQuote(archiveName)) \(Self.shellQuote(entry.name))"
+            let safeEntry = entry.name.hasPrefix("-") ? "./\(entry.name)" : entry.name
+            let archiveName = "\(safeEntry).tar.gz"
+            let cmd = "cd -- \(Self.shellQuote(parent.isEmpty ? "/" : parent)) && tar -czf \(Self.shellQuote(archiveName)) -- \(Self.shellQuote(safeEntry))"
             do {
                 _ = try await client.executeCommand(cmd)
                 try await self.loadDirectory(at: await MainActor.run { self.currentPath })
@@ -484,15 +510,17 @@ final class SFTPController: ObservableObject, Identifiable {
     }
 
     func decompress(entry: RemoteFileEntry) {
+        guard !SecurityLockService.isCurrentlyLocked else { return }
         Task.detached { [weak self] in
             guard let self, let client = self.sshClient else { return }
             let parent = (entry.fullPath as NSString).deletingLastPathComponent
+            let safeEntry = entry.name.hasPrefix("-") ? "./\(entry.name)" : entry.name
             let lower = entry.name.lowercased()
             let cmd: String
             if lower.hasSuffix(".zip") {
-                cmd = "cd \(Self.shellQuote(parent.isEmpty ? "/" : parent)) && unzip -o \(Self.shellQuote(entry.name))"
+                cmd = "cd -- \(Self.shellQuote(parent.isEmpty ? "/" : parent)) && unzip -o -- \(Self.shellQuote(safeEntry))"
             } else {
-                cmd = "cd \(Self.shellQuote(parent.isEmpty ? "/" : parent)) && tar -xf \(Self.shellQuote(entry.name))"
+                cmd = "cd -- \(Self.shellQuote(parent.isEmpty ? "/" : parent)) && tar -xf \(Self.shellQuote(safeEntry))"
             }
             do {
                 _ = try await client.executeCommand(cmd)
@@ -506,8 +534,9 @@ final class SFTPController: ObservableObject, Identifiable {
     // MARK: - Text Editing (Inline & External)
 
     func openInlineEditor(for entry: RemoteFileEntry) {
+        guard !SecurityLockService.isCurrentlyLocked else { return }
         Task.detached { [weak self] in
-            guard let self, let sftp = self.sftpClient else { return }
+            guard let self, !SecurityLockService.isCurrentlyLocked, let sftp = self.sftpClient else { return }
             do {
                 let buf = try await sftp.withFile(filePath: entry.fullPath, flags: .read) { file in
                     try await file.readAll()
@@ -523,8 +552,9 @@ final class SFTPController: ObservableObject, Identifiable {
     }
 
     func saveInlineEdit(path: String, content: String) {
+        guard !SecurityLockService.isCurrentlyLocked else { return }
         Task.detached { [weak self] in
-            guard let self, let sftp = self.sftpClient else { return }
+            guard let self, !SecurityLockService.isCurrentlyLocked, let sftp = self.sftpClient else { return }
             do {
                 let data = Data(content.utf8)
                 try await self.writeData(data, toRemotePath: path, sftp: sftp)
@@ -536,15 +566,18 @@ final class SFTPController: ObservableObject, Identifiable {
     }
 
     func openInExternalEditor(for entry: RemoteFileEntry) {
+        guard !SecurityLockService.isCurrentlyLocked else { return }
+        cleanupExternalEditTempDir()
         Task.detached { [weak self] in
-            guard let self, let sftp = self.sftpClient else { return }
+            guard let self, !SecurityLockService.isCurrentlyLocked, let sftp = self.sftpClient else { return }
             do {
                 let buf = try await sftp.withFile(filePath: entry.fullPath, flags: .read) { file in
                     try await file.readAll()
                 }
-                let tempURL = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("sshclient-edit-\(UUID().uuidString)-\(entry.name)")
-                try Data(buf.readableBytesView).write(to: tempURL)
+                let tempDir = try SSHKeyService.makeSecureTempDir(prefix: "sshclient-edit")
+                let safeName = URL(fileURLWithPath: entry.name).lastPathComponent
+                let tempURL = tempDir.appendingPathComponent(safeName.isEmpty ? "file" : safeName)
+                try SSHKeyService.writeSecureFile(Data(buf.readableBytesView), to: tempURL, mode: 0o600)
                 await MainActor.run {
                     self.externalEditTempFile = (entry.fullPath, tempURL)
                     let editorPath = AppStore.shared.data.settings.externalEditorPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -565,9 +598,9 @@ final class SFTPController: ObservableObject, Identifiable {
     }
 
     func uploadExternalEditedFile() {
-        guard let item = externalEditTempFile else { return }
+        guard !SecurityLockService.isCurrentlyLocked, let item = externalEditTempFile else { return }
         Task.detached { [weak self] in
-            guard let self, let sftp = self.sftpClient else { return }
+            guard let self, !SecurityLockService.isCurrentlyLocked, let sftp = self.sftpClient else { return }
             do {
                 let data = try Data(contentsOf: item.localURL)
                 try await self.writeData(data, toRemotePath: item.remotePath, sftp: sftp)
@@ -581,6 +614,7 @@ final class SFTPController: ObservableObject, Identifiable {
     // MARK: - Upload / Download
 
     func uploadFiles(urls: [URL]) {
+        guard !SecurityLockService.isCurrentlyLocked else { return }
         let autoStart = AppStore.shared.data.settings.sftpAutoStartTransfers
         for url in urls {
             if autoStart {
@@ -594,6 +628,7 @@ final class SFTPController: ObservableObject, Identifiable {
     }
 
     func startTransfer(id: UUID) {
+        guard !SecurityLockService.isCurrentlyLocked else { return }
         if let pending = pendingUploads.removeValue(forKey: id) {
             uploadSingleFile(localURL: pending.localURL, toDirectory: pending.directory, existingTransferId: id)
         } else if let pending = pendingDownloads.removeValue(forKey: id) {
@@ -661,6 +696,7 @@ final class SFTPController: ObservableObject, Identifiable {
     }
 
     func download(entry: RemoteFileEntry, to localURL: URL) {
+        guard !SecurityLockService.isCurrentlyLocked else { return }
         if AppStore.shared.data.settings.sftpAutoStartTransfers {
             executeDownload(entry: entry, to: localURL, existingTransferId: nil)
         } else {
@@ -740,6 +776,6 @@ final class SFTPController: ObservableObject, Identifiable {
     }
 
     nonisolated private static func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        ShellQuoting.quote(value)
     }
 }

@@ -329,6 +329,9 @@ struct PortForwardRule: Identifiable, Codable, Hashable, Sendable {
     var targetHost: String
     var targetPort: Int
     var autoStart: Bool
+    var allowNonLoopbackBind: Bool
+    var allowPrivateDestinations: Bool
+    var socksAuthUsername: String
 
     init(
         id: UUID = UUID(),
@@ -339,7 +342,10 @@ struct PortForwardRule: Identifiable, Codable, Hashable, Sendable {
         bindPort: Int,
         targetHost: String = "127.0.0.1",
         targetPort: Int = 80,
-        autoStart: Bool = false
+        autoStart: Bool = false,
+        allowNonLoopbackBind: Bool = false,
+        allowPrivateDestinations: Bool = false,
+        socksAuthUsername: String = ""
     ) {
         self.id = id
         self.name = name
@@ -350,6 +356,25 @@ struct PortForwardRule: Identifiable, Codable, Hashable, Sendable {
         self.targetHost = targetHost
         self.targetPort = targetPort
         self.autoStart = autoStart
+        self.allowNonLoopbackBind = allowNonLoopbackBind
+        self.allowPrivateDestinations = allowPrivateDestinations
+        self.socksAuthUsername = socksAuthUsername
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Tunnel"
+        hostId = try c.decode(UUID.self, forKey: .hostId)
+        kind = try c.decodeIfPresent(PortForwardKind.self, forKey: .kind) ?? .local
+        bindHost = try c.decodeIfPresent(String.self, forKey: .bindHost) ?? "127.0.0.1"
+        bindPort = try c.decode(Int.self, forKey: .bindPort)
+        targetHost = try c.decodeIfPresent(String.self, forKey: .targetHost) ?? "127.0.0.1"
+        targetPort = try c.decodeIfPresent(Int.self, forKey: .targetPort) ?? 80
+        autoStart = try c.decodeIfPresent(Bool.self, forKey: .autoStart) ?? false
+        allowNonLoopbackBind = try c.decodeIfPresent(Bool.self, forKey: .allowNonLoopbackBind) ?? false
+        allowPrivateDestinations = try c.decodeIfPresent(Bool.self, forKey: .allowPrivateDestinations) ?? false
+        socksAuthUsername = try c.decodeIfPresent(String.self, forKey: .socksAuthUsername) ?? ""
     }
 }
 
@@ -474,6 +499,7 @@ struct TerminalSettings: Codable, Equatable, Sendable {
     var showHostSidebar: Bool = true
     var showRightInspector: Bool = true
     var requireBiometricLock: Bool = false
+    var biometricsOnlyLock: Bool = false
     var autoLockMinutes: Int = 0
     var globalProxy: ProxyConfig = ProxyConfig()
     var syncFolderPath: String = ""
@@ -539,6 +565,7 @@ struct TerminalSettings: Codable, Equatable, Sendable {
         showHostSidebar = try c.decodeIfPresent(Bool.self, forKey: .showHostSidebar) ?? true
         showRightInspector = try c.decodeIfPresent(Bool.self, forKey: .showRightInspector) ?? true
         requireBiometricLock = try c.decodeIfPresent(Bool.self, forKey: .requireBiometricLock) ?? false
+        biometricsOnlyLock = try c.decodeIfPresent(Bool.self, forKey: .biometricsOnlyLock) ?? false
         autoLockMinutes = try c.decodeIfPresent(Int.self, forKey: .autoLockMinutes) ?? 0
         globalProxy = try c.decodeIfPresent(ProxyConfig.self, forKey: .globalProxy) ?? ProxyConfig()
         syncFolderPath = try c.decodeIfPresent(String.self, forKey: .syncFolderPath) ?? ""

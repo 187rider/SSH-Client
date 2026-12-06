@@ -18,8 +18,13 @@ struct SSHClientApp: App {
     @StateObject private var lockService = SecurityLockService.shared
     @StateObject private var syncService = SyncService.shared
 
+    init() {
+        KeychainService.shared.migrateAndPurgeLegacyPlaintextVault()
+        SSHKeyService.cleanupStaleTempArtifacts()
+    }
+
     var body: some Scene {
-        WindowGroup("SSHClient") {
+        WindowGroup("SSH Client") {
             MainWindowView()
                 .environmentObject(store)
                 .environmentObject(workspace)
@@ -43,14 +48,17 @@ struct SSHClientApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("New Local Terminal") {
+                    guard !lockService.isLocked else { return }
                     workspace.openLocalDesktopSession()
                 }
                 .keyboardShortcut("t", modifiers: .command)
+                .disabled(lockService.isLocked)
 
                 Button("Toggle Host Sidebar") {
                     store.data.settings.showHostSidebar.toggle()
                 }
                 .keyboardShortcut("s", modifiers: [.command, .control])
+                .disabled(lockService.isLocked)
 
                 Button("Close Active Session") {
                     if let ds = workspace.activeDesktopSession {
@@ -58,7 +66,7 @@ struct SSHClientApp: App {
                     }
                 }
                 .keyboardShortcut("w", modifiers: .command)
-                .disabled(workspace.activeDesktopSession == nil)
+                .disabled(lockService.isLocked || workspace.activeDesktopSession == nil)
 
                 Divider()
 
@@ -70,14 +78,18 @@ struct SSHClientApp: App {
 
             CommandMenu("Terminal") {
                 Button("Split Horizontally") {
+                    guard !lockService.isLocked else { return }
                     workspace.splitFocusedPane(axis: .horizontal)
                 }
                 .keyboardShortcut("d", modifiers: .command)
+                .disabled(lockService.isLocked)
 
                 Button("Split Vertically") {
+                    guard !lockService.isLocked else { return }
                     workspace.splitFocusedPane(axis: .vertical)
                 }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
+                .disabled(lockService.isLocked)
 
                 Divider()
 
@@ -85,16 +97,19 @@ struct SSHClientApp: App {
                     workspace.showSearchBar.toggle()
                 }
                 .keyboardShortcut("f", modifiers: .command)
+                .disabled(lockService.isLocked)
 
                 Button("Clear Scrollback") {
                     workspace.focusedSession?.clearScreenAndScrollback()
                 }
                 .keyboardShortcut("k", modifiers: .command)
+                .disabled(lockService.isLocked)
 
                 Button("Toggle Broadcast Input") {
                     workspace.broadcastEnabled.toggle()
                 }
                 .keyboardShortcut("b", modifiers: [.command, .shift])
+                .disabled(lockService.isLocked)
 
                 Divider()
 

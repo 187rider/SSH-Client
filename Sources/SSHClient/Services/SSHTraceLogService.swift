@@ -56,6 +56,7 @@ struct BackupSnapshotItem: Identifiable, Hashable, Sendable {
     let url: URL
     let date: Date
     let sizeBytes: Int64
+    let isEncrypted: Bool
 }
 
 enum BackupSnapshotService {
@@ -65,7 +66,7 @@ enum BackupSnapshotService {
         let dir = appSupport
             .appendingPathComponent("SSHClient", isDirectory: true)
             .appendingPathComponent("Backups", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         return dir
     }
 
@@ -74,14 +75,14 @@ enum BackupSnapshotService {
         let dir = localBackupsDirectory()
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd-HHmmss"
-        let filename = "SSHClient-Backup-\(formatter.string(from: Date())).json"
+        let filename = "SSHClient-Backup-\(formatter.string(from: Date())).sshcbak"
         let fileURL = dir.appendingPathComponent(filename)
         try store.exportBackup(to: fileURL)
 
         let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
         let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
         let modDate = (attrs?[.modificationDate] as? Date) ?? Date()
-        return BackupSnapshotItem(url: fileURL, date: modDate, sizeBytes: size)
+        return BackupSnapshotItem(url: fileURL, date: modDate, sizeBytes: size, isEncrypted: true)
     }
 
     static func listLocalBackups() -> [BackupSnapshotItem] {
@@ -102,12 +103,16 @@ enum BackupSnapshotService {
         }
 
         return urls
-            .filter { $0.pathExtension.lowercased() == "json" }
+            .filter {
+                let ext = $0.pathExtension.lowercased()
+                return ext == "sshcbak" || ext == "json"
+            }
             .map { url in
                 let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .creationDateKey])
                 let size = Int64(values?.fileSize ?? 0)
                 let date = values?.contentModificationDate ?? values?.creationDate ?? Date.distantPast
-                return BackupSnapshotItem(url: url, date: date, sizeBytes: size)
+                let isEnc = url.pathExtension.lowercased() == "sshcbak"
+                return BackupSnapshotItem(url: url, date: date, sizeBytes: size, isEncrypted: isEnc)
             }
     }
 }

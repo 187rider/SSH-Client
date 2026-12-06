@@ -39,16 +39,35 @@ final class HostKeyTrustService: ObservableObject {
 
     private init() {}
 
-    func trustedFingerprintSnapshot(for host: String, port: Int) -> String? {
-        let key = "\(host.lowercased()):\(port)"
-        if let saved = AppStore.shared.data.knownHosts.first(where: { $0.hostPort == key })?.fingerprint {
+    nonisolated static func formatHostPort(host: String, port: Int) -> String {
+        let lower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains(":") && !lower.hasPrefix("[") {
+            return "[\(lower)]:\(port)"
+        }
+        return "\(lower):\(port)"
+    }
+
+    func trustedFingerprintSnapshot(forHostPort hostPort: String) -> String? {
+        if let saved = AppStore.shared.data.knownHosts.first(where: { $0.hostPort == hostPort })?.fingerprint {
             return saved
         }
-        return sessionTrustedFingerprints[key]
+        return sessionTrustedFingerprints[hostPort]
+    }
+
+    func trustedFingerprintSnapshot(for host: String, port: Int) -> String? {
+        let canonical = Self.formatHostPort(host: host, port: port)
+        if let hit = trustedFingerprintSnapshot(forHostPort: canonical) {
+            return hit
+        }
+        let legacy = "\(host.lowercased()):\(port)"
+        if legacy != canonical {
+            return trustedFingerprintSnapshot(forHostPort: legacy)
+        }
+        return nil
     }
 
     func validator(for host: String, port: Int) -> SSHHostKeyValidator {
-        let hostPort = "\(host.lowercased()):\(port)"
+        let hostPort = Self.formatHostPort(host: host, port: port)
         let expected = trustedFingerprintSnapshot(for: host, port: port)
         let delegate = SynchronousHostKeyDelegate(hostPort: hostPort, expectedFingerprint: expected)
         return .custom(delegate)
@@ -56,10 +75,8 @@ final class HostKeyTrustService: ObservableObject {
 
     func requestUserDecision(for needed: HostKeyVerificationNeeded) async -> HostKeyDecision {
         // Re-check in case another concurrent task already prompted & saved it
-        if let current = trustedFingerprintSnapshot(
-            for: String(needed.hostPort.split(separator: ":").first ?? ""),
-            port: Int(needed.hostPort.split(separator: ":").last ?? "22") ?? 22
-        ), current == needed.fingerprint {
+        if let current = trustedFingerprintSnapshot(forHostPort: needed.hostPort),
+           current == needed.fingerprint {
             return .trustOnce
         }
 

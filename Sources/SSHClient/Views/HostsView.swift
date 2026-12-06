@@ -3,6 +3,7 @@ import SwiftUI
 struct HostsView: View {
     @EnvironmentObject var store: AppStore
     @EnvironmentObject var workspace: WorkspaceManager
+    @EnvironmentObject var lockService: SecurityLockService
     @Environment(\.colorScheme) private var scheme
 
     @Binding var showQuickConnect: Bool
@@ -156,6 +157,13 @@ struct HostsView: View {
         }
         .sheet(item: $editingHost) { host in
             HostEditorSheet(existingHost: host)
+        }
+        .onChange(of: lockService.isLocked) { _, locked in
+            if locked {
+                isPresentingNewHost = false
+                editingHost = nil
+                showNewGroupAlert = false
+            }
         }
         .alert("New Host Group", isPresented: $showNewGroupAlert) {
             TextField("Group Name", text: $newGroupName)

@@ -61,7 +61,11 @@ enum DNSResolverService {
     }
 
     nonisolated private static func queryDoH(hostname: String, recordType: String, endpoint: String) async -> String? {
-        guard var comps = URLComponents(string: endpoint) else { return nil }
+        guard var comps = URLComponents(string: endpoint),
+              comps.scheme?.lowercased() == "https",
+              let host = comps.host, !host.isEmpty else {
+            return nil
+        }
         var items = comps.queryItems ?? []
         items.append(URLQueryItem(name: "name", value: hostname))
         items.append(URLQueryItem(name: "type", value: recordType))

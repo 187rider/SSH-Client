@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 @preconcurrency import Citadel
 import Crypto
@@ -10,6 +11,7 @@ enum SSHKeyServiceError: LocalizedError {
     case keyNotFound(String)
     case unsupportedKeyFormat(String)
     case invalidPassphraseOrCorruptKey(String)
+    case appLocked
 
     var errorDescription: String? {
         switch self {
@@ -17,6 +19,7 @@ enum SSHKeyServiceError: LocalizedError {
         case .keyNotFound(let msg): return "SSH key not found: \(msg)"
         case .unsupportedKeyFormat(let msg): return "Unsupported SSH key format: \(msg)"
         case .invalidPassphraseOrCorruptKey(let msg): return "Failed to decrypt/parse SSH key: \(msg)"
+        case .appLocked: return "SSH Client is locked. Unlock to access SSH credentials."
         }
     }
 }
@@ -28,7 +31,31 @@ enum SSHKeyService {
         let fingerprint: String
     }
 
-    // MARK: - Key Generation (via /usr/bin/ssh-keygen)
+    private static let tempPrefixes = [
+        "sshclient-keygen-",
+        "sshclient-inspect-",
+        "sshclient-pem-",
+        "sshclient-openssh-",
+        "sshclient-conv-",
+        "sshclient-edit-",
+    ]
+
+    /// Sweeps any leftover temporary key or editor artifacts from a previous crashed/killed run.
+    static func cleanupStaleTempArtifacts() {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+        guard let items = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) else {
+            return
+        }
+        for item in items {
+            let name = item.lastPathComponent
+            if tempPrefixes.contains(where: { name.hasPrefix($0) }) {
+                wipeAndRemoveDirectory(item)
+            }
+        }
+    }
+
+    // MARK: - Key Generation (via /usr/bin/ssh-keygen without passphrase on argv)
 
     static func generateKeyPair(
         algorithm: SSHKeyAlgorithm,
@@ -36,10 +63,8 @@ enum SSHKeyService {
         passphrase: String
     ) async throws -> GeneratedKeyPair {
         try await Task.detached(priority: .userInitiated) {
-            let tempDir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("sshclient-keygen-\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let tempDir = try makeSecureTempDir(prefix: "sshclient-keygen")
+            defer { wipeAndRemoveDirectory(tempDir) }
 
             let keyPath = tempDir.appendingPathComponent("id_key").path
             var args = ["-q"]
@@ -53,9 +78,17 @@ enum SSHKeyService {
             case .rsa4096:
                 args += ["-t", "rsa", "-b", "4096"]
             }
-            args += ["-C", comment, "-N", passphrase, "-f", keyPath]
+            args += ["-C", comment, "-f", keyPath]
 
-            let result = try runProcess(executable: "/usr/bin/ssh-keygen", arguments: args)
+            let result: ProcessOutput
+            if passphrase.isEmpty {
+                args += ["-N", ""]
+                result = try runProcess(executable: "/usr/bin/ssh-keygen", arguments: args)
+            } else {
+                // Supply non-empty passphrase strictly via SSH_ASKPASS (never argv).
+                result = try runSSHKeygenWithAskpass(arguments: args, passphrase: passphrase, tempDir: tempDir)
+            }
+
             guard result.status == 0 else {
                 throw SSHKeyServiceError.generationFailed(result.stderr.isEmpty ? "exit \(result.status)" : result.stderr)
             }
@@ -75,27 +108,34 @@ enum SSHKeyService {
         passphrase: String?
     ) async throws -> (algorithm: SSHKeyAlgorithm, publicKey: String, fingerprint: String) {
         try await Task.detached(priority: .userInitiated) {
-            let tempDir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("sshclient-inspect-\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let tempDir = try makeSecureTempDir(prefix: "sshclient-inspect")
+            defer { wipeAndRemoveDirectory(tempDir) }
 
-            let keyPath = tempDir.appendingPathComponent("id_key").path
+            let keyURL = tempDir.appendingPathComponent("id_key")
             let normalized = rawPrivateKey.hasSuffix("\n") ? rawPrivateKey : rawPrivateKey + "\n"
-            try normalized.write(toFile: keyPath, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyPath)
+            try writeSecureFile(Data(normalized.utf8), to: keyURL, mode: 0o600)
 
-            let pubRes = try runProcess(
-                executable: "/usr/bin/ssh-keygen",
-                arguments: ["-y", "-P", passphrase ?? "", "-f", keyPath]
-            )
+            let pubRes: ProcessOutput
+            if let pass = passphrase, !pass.isEmpty {
+                pubRes = try runSSHKeygenWithAskpass(
+                    arguments: ["-y", "-f", keyURL.path],
+                    passphrase: pass,
+                    tempDir: tempDir
+                )
+            } else {
+                pubRes = try runProcess(
+                    executable: "/usr/bin/ssh-keygen",
+                    arguments: ["-y", "-P", "", "-f", keyURL.path]
+                )
+            }
             guard pubRes.status == 0 else {
                 throw SSHKeyServiceError.invalidPassphraseOrCorruptKey(pubRes.stderr)
             }
+
             let pubKey = pubRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            let pubPath = keyPath + ".pub"
-            try (pubKey + "\n").write(toFile: pubPath, atomically: true, encoding: .utf8)
-            let fp = try fingerprintForPublicKeyFile(pubPath)
+            let pubURL = tempDir.appendingPathComponent("id_key.pub")
+            try writeSecureFile(Data((pubKey + "\n").utf8), to: pubURL, mode: 0o600)
+            let fp = try fingerprintForPublicKeyFile(pubURL.path)
 
             let algo: SSHKeyAlgorithm
             if pubKey.hasPrefix("ssh-ed25519") {
@@ -131,6 +171,10 @@ enum SSHKeyService {
         keychainEntry: KeychainEntry? = nil,
         passwordOverride: String? = nil
     ) throws -> [@Sendable () -> SSHAuthenticationMethod] {
+        guard !SecurityLockService.isCurrentlyLocked else {
+            throw SSHKeyServiceError.appLocked
+        }
+
         if host.useKeychainAccess, let entry = keychainEntry {
             let trimmedUser = entry.username.trimmingCharacters(in: .whitespacesAndNewlines)
             let effectiveUser = trimmedUser.isEmpty ? host.username : trimmedUser
@@ -202,7 +246,7 @@ enum SSHKeyService {
             .replacingOccurrences(of: "\r\n", with: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // 1. Try Citadel's direct OpenSSH Ed25519 parser
+        // 1. Try Citadel's direct OpenSSH Ed25519 parser (in-process, no temp files or child process)
         if let ed = try? Curve25519.Signing.PrivateKey(sshEd25519: trimmed, decryptionKey: decryptionKey) {
             Task { @MainActor in
                 SSHTraceLogService.shared.log(.publicKey, "Prepared ssh-ed25519 key for \(username)")
@@ -234,7 +278,7 @@ enum SSHKeyService {
             return [{ .p521(username: username, privateKey: p521) }]
         }
 
-        // 4. Convert OpenSSH or encrypted RSA key to unencrypted PEM (or PKCS#8) for RFC 8332 rsa-sha2-256 / rsa-sha2-512
+        // 4. Convert OpenSSH or encrypted RSA key to unencrypted PEM for RFC 8332 rsa-sha2-256 / rsa-sha2-512
         if let pem = try? convertPrivateKeyToPEM(trimmed, passphrase: passphrase),
            let rsaSigningKey = try? _RSA.Signing.PrivateKey(unsafePEMRepresentation: pem) {
             let legacySource: String?
@@ -251,7 +295,7 @@ enum SSHKeyService {
             )
         }
 
-        // 5. Convert classic PEM / PKCS8 / encrypted Ed25519 or RSA to unencrypted OpenSSH format via ssh-keygen -o
+        // 5. Convert classic PEM / PKCS8 / encrypted Ed25519 or RSA to unencrypted OpenSSH format
         if let openSSH = try? convertPrivateKeyToOpenSSH(trimmed, passphrase: passphrase) {
             if let ed = try? Curve25519.Signing.PrivateKey(sshEd25519: openSSH, decryptionKey: nil) {
                 return [{ .ed25519(username: username, privateKey: ed) }]
@@ -264,7 +308,7 @@ enum SSHKeyService {
             }
         }
 
-        // 6. Convert OpenSSH ECDSA/RSA key to unencrypted PKCS8 PEM via ssh-keygen + openssl
+        // 6. Convert OpenSSH ECDSA/RSA key to unencrypted PKCS8 PEM
         if let pkcs8 = try? convertPrivateKeyToPKCS8(trimmed, passphrase: passphrase) {
             if let rsaSigningKey = try? _RSA.Signing.PrivateKey(unsafePEMRepresentation: pkcs8) {
                 return makeRSAAuthBuilders(
@@ -325,71 +369,227 @@ enum SSHKeyService {
     }
 
     private static func convertPrivateKeyToPEM(_ keyText: String, passphrase: String?) throws -> String {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("sshclient-pem-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let tempDir = try makeSecureTempDir(prefix: "sshclient-pem")
+        defer { wipeAndRemoveDirectory(tempDir) }
 
-        let keyPath = tempDir.appendingPathComponent("id_key").path
+        let keyURL = tempDir.appendingPathComponent("id_key")
         let normalized = keyText.hasSuffix("\n") ? keyText : keyText + "\n"
-        try normalized.write(toFile: keyPath, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyPath)
+        try writeSecureFile(Data(normalized.utf8), to: keyURL, mode: 0o600)
 
-        let res = try runProcess(
-            executable: "/usr/bin/ssh-keygen",
-            arguments: ["-p", "-P", passphrase ?? "", "-N", "", "-m", "PEM", "-f", keyPath]
+        let res = try runKeygenReencrypt(
+            extraArgs: ["-m", "PEM"],
+            keyPath: keyURL.path,
+            oldPassphrase: passphrase,
+            tempDir: tempDir
         )
         guard res.status == 0 else {
             throw SSHKeyServiceError.invalidPassphraseOrCorruptKey(res.stderr)
         }
-        return try String(contentsOfFile: keyPath, encoding: .utf8)
+        return try String(contentsOf: keyURL, encoding: .utf8)
     }
 
     private static func convertPrivateKeyToOpenSSH(_ keyText: String, passphrase: String?) throws -> String {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("sshclient-openssh-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let tempDir = try makeSecureTempDir(prefix: "sshclient-openssh")
+        defer { wipeAndRemoveDirectory(tempDir) }
 
-        let keyPath = tempDir.appendingPathComponent("id_key").path
+        let keyURL = tempDir.appendingPathComponent("id_key")
         let normalized = keyText.hasSuffix("\n") ? keyText : keyText + "\n"
-        try normalized.write(toFile: keyPath, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyPath)
+        try writeSecureFile(Data(normalized.utf8), to: keyURL, mode: 0o600)
 
-        let res = try runProcess(
-            executable: "/usr/bin/ssh-keygen",
-            arguments: ["-p", "-P", passphrase ?? "", "-N", "", "-o", "-f", keyPath]
+        let res = try runKeygenReencrypt(
+            extraArgs: ["-o"],
+            keyPath: keyURL.path,
+            oldPassphrase: passphrase,
+            tempDir: tempDir
         )
         guard res.status == 0 else {
             throw SSHKeyServiceError.invalidPassphraseOrCorruptKey(res.stderr)
         }
-        return try String(contentsOfFile: keyPath, encoding: .utf8)
+        return try String(contentsOf: keyURL, encoding: .utf8)
     }
 
     private static func convertPrivateKeyToPKCS8(_ keyText: String, passphrase: String?) throws -> String {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("sshclient-conv-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let tempDir = try makeSecureTempDir(prefix: "sshclient-conv")
+        defer { wipeAndRemoveDirectory(tempDir) }
 
-        let keyPath = tempDir.appendingPathComponent("id_key").path
+        let keyURL = tempDir.appendingPathComponent("id_key")
         let normalized = keyText.hasSuffix("\n") ? keyText : keyText + "\n"
-        try normalized.write(toFile: keyPath, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyPath)
+        try writeSecureFile(Data(normalized.utf8), to: keyURL, mode: 0o600)
 
-        // Strip passphrase & convert to classic PEM via ssh-keygen -p
-        _ = try runProcess(
-            executable: "/usr/bin/ssh-keygen",
-            arguments: ["-p", "-P", passphrase ?? "", "-N", "", "-m", "PEM", "-f", keyPath]
+        _ = try runKeygenReencrypt(
+            extraArgs: ["-m", "PEM"],
+            keyPath: keyURL.path,
+            oldPassphrase: passphrase,
+            tempDir: tempDir
         )
         let pkcs8Res = try runProcess(
             executable: "/usr/bin/openssl",
-            arguments: ["pkcs8", "-topk8", "-nocrypt", "-in", keyPath]
+            arguments: ["pkcs8", "-topk8", "-nocrypt", "-in", keyURL.path]
         )
         guard pkcs8Res.status == 0 else {
             throw SSHKeyServiceError.unsupportedKeyFormat(pkcs8Res.stderr)
         }
         return pkcs8Res.stdout
+    }
+
+    private static func runKeygenReencrypt(
+        extraArgs: [String],
+        keyPath: String,
+        oldPassphrase: String?,
+        tempDir: URL
+    ) throws -> ProcessOutput {
+        if let pass = oldPassphrase, !pass.isEmpty {
+            // Omit -P so the secret passphrase never appears in argv; supply via SSH_ASKPASS.
+            let args = ["-p", "-N", ""] + extraArgs + ["-f", keyPath]
+            return try runSSHKeygenWithAskpass(arguments: args, passphrase: pass, tempDir: tempDir)
+        } else {
+            let args = ["-p", "-P", "", "-N", ""] + extraArgs + ["-f", keyPath]
+            return try runProcess(executable: "/usr/bin/ssh-keygen", arguments: args)
+        }
+    }
+
+    // MARK: - Secure Temp Files & Askpass Helper
+
+    static func makeSecureTempDir(prefix: String) throws -> URL {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        guard Darwin.mkdir(tempDir.path, 0o700) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        // Enforce exact 0700 regardless of process umask and verify directory ownership & non-symlink.
+        _ = Darwin.chmod(tempDir.path, 0o700)
+        var st = stat()
+        guard Darwin.lstat(tempDir.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFDIR,
+              st.st_uid == Darwin.getuid() else {
+            try? FileManager.default.removeItem(at: tempDir)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+        }
+        return tempDir
+    }
+
+    /// Creates a new file with restrictive POSIX permissions *before* any secret bytes are written,
+    /// enforcing exact mode via `fchmod` regardless of process umask.
+    static func writeSecureFile(_ data: Data, to url: URL, mode: mode_t = 0o600) throws {
+        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { Darwin.close(fd) }
+        _ = Darwin.fchmod(fd, mode)
+
+        try data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var remaining = rawBuf.count
+            var offset = 0
+            while remaining > 0 {
+                let written = Darwin.write(fd, base.advanced(by: offset), remaining)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                remaining -= written
+                offset += written
+            }
+        }
+    }
+
+    /// Recursively wipes regular files inside `dir` without EVER following symlinks,
+    /// opening each regular file with `O_NOFOLLOW` + `fstat` verification before zero-overwriting.
+    static func wipeAndRemoveDirectory(_ dir: URL) {
+        let fm = FileManager.default
+        var rootStat = stat()
+        guard Darwin.lstat(dir.path, &rootStat) == 0 else { return }
+
+        // If the top-level entry is a symlink, unlink it without following.
+        if (rootStat.st_mode & S_IFMT) == S_IFLNK {
+            _ = Darwin.unlink(dir.path)
+            return
+        }
+
+        if (rootStat.st_mode & S_IFMT) == S_IFREG {
+            wipeSingleRegularFileNoFollow(path: dir.path)
+            _ = Darwin.unlink(dir.path)
+            return
+        }
+
+        guard (rootStat.st_mode & S_IFMT) == S_IFDIR, rootStat.st_uid == Darwin.getuid() else {
+            return
+        }
+
+        if let children = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for child in children {
+                var childStat = stat()
+                guard Darwin.lstat(child.path, &childStat) == 0 else { continue }
+                let ftype = childStat.st_mode & S_IFMT
+                if ftype == S_IFLNK {
+                    _ = Darwin.unlink(child.path)
+                } else if ftype == S_IFDIR {
+                    wipeAndRemoveDirectory(child)
+                } else if ftype == S_IFREG {
+                    wipeSingleRegularFileNoFollow(path: child.path)
+                    _ = Darwin.unlink(child.path)
+                }
+            }
+        }
+        _ = Darwin.rmdir(dir.path)
+        if fm.fileExists(atPath: dir.path) {
+            try? fm.removeItem(at: dir)
+        }
+    }
+
+    private static func wipeSingleRegularFileNoFollow(path: String) {
+        let fd = Darwin.open(path, O_WRONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == Darwin.getuid(),
+              st.st_size > 0 else {
+            return
+        }
+
+        var remaining = Int(st.st_size)
+        let zeros = [UInt8](repeating: 0, count: min(remaining, 4096))
+        _ = Darwin.lseek(fd, 0, SEEK_SET)
+        zeros.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            while remaining > 0 {
+                let toWrite = min(remaining, rawBuf.count)
+                let written = Darwin.write(fd, base, toWrite)
+                if written <= 0 { break }
+                remaining -= written
+            }
+        }
+    }
+
+    /// Runs `/usr/bin/ssh-keygen` with `SSH_ASKPASS` + `SSH_ASKPASS_REQUIRE=force` so the passphrase
+    /// is read from a `0600` file inside the `0700` temp directory and never placed in argv.
+    private static func runSSHKeygenWithAskpass(
+        arguments: [String],
+        passphrase: String,
+        tempDir: URL
+    ) throws -> ProcessOutput {
+        let passFile = tempDir.appendingPathComponent("askpass_secret_\(UUID().uuidString)")
+        let scriptFile = tempDir.appendingPathComponent("askpass_\(UUID().uuidString).sh")
+
+        try writeSecureFile(Data((passphrase + "\n").utf8), to: passFile, mode: 0o600)
+        let script = "#!/bin/sh\nexec /bin/cat \(ShellQuoting.quote(passFile.path))\n"
+        try writeSecureFile(Data(script.utf8), to: scriptFile, mode: 0o700)
+
+        var env = ProcessInfo.processInfo.environment
+        env["SSH_ASKPASS"] = scriptFile.path
+        env["SSH_ASKPASS_REQUIRE"] = "force"
+        env["DISPLAY"] = "sshclient:0"
+
+        return try runProcess(
+            executable: "/usr/bin/ssh-keygen",
+            arguments: arguments,
+            environment: env,
+            detachStdin: true
+        )
     }
 
     // MARK: - Process Helper
@@ -400,10 +600,21 @@ enum SSHKeyService {
         let stderr: String
     }
 
-    private static func runProcess(executable: String, arguments: [String]) throws -> ProcessOutput {
+    private static func runProcess(
+        executable: String,
+        arguments: [String],
+        environment: [String: String]? = nil,
+        detachStdin: Bool = false
+    ) throws -> ProcessOutput {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        if let environment {
+            process.environment = environment
+        }
+        if detachStdin {
+            process.standardInput = FileHandle.nullDevice
+        }
 
         let outPipe = Pipe()
         let errPipe = Pipe()

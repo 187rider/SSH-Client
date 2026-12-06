@@ -3,5 +3,7 @@
 .swiftpm/
 SSH Term.app/
 SSHClient.app/
+SSH Client.app/
+strix_runs/
 *.zip
 *.log

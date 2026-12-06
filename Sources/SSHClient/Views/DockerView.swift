@@ -73,10 +73,18 @@ struct DockerView: View {
                         HStack(spacing: 6) {
                             if container.isRunning {
                                 Button("Exec") {
+                                    guard !SecurityLockService.isCurrentlyLocked,
+                                          let cmd = DockerController.execCommand(
+                                            runtime: controller.host.containerRuntime,
+                                            containerId: container.id
+                                          ) else {
+                                        controller.errorMessage = "Rejected unsafe container identifier or app is locked."
+                                        return
+                                    }
                                     workspace.openTerminal(
                                         for: controller.host,
                                         passwordOverride: controller.passwordOverride,
-                                        initialCommand: "\(controller.host.containerRuntime.rawValue) exec -it \(container.id) sh",
+                                        initialCommand: cmd,
                                         titleOverride: "Exec · \(container.name)"
                                     )
                                 }

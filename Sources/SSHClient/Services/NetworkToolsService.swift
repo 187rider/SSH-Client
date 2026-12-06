@@ -15,11 +15,21 @@ final class PingRunner: ObservableObject {
         stop()
         lines = []
         rttSamples = []
+
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.count <= 253,
+              !trimmed.hasPrefix("-"),
+              !trimmed.unicodeScalars.contains(where: { $0.value < 0x21 || $0.value == 0x7F }) else {
+            lines.append("Invalid host address.")
+            return
+        }
+
         isRunning = true
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/sbin/ping")
-        proc.arguments = ["-c", "\(max(1, min(100, count)))", host]
+        proc.arguments = ["-c", "\(max(1, min(100, count)))", "--", trimmed]
 
         let pipe = Pipe()
         proc.standardOutput = pipe
@@ -195,23 +205,45 @@ enum IPLookupService {
     }
 
     static func fetchGeoIP(ip: String) async throws -> String {
-        guard let encoded = ip.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-              let url = URL(string: "http://ip-api.com/json/\(encoded)") else {
+        let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard DNSResolverService.isIPAddress(trimmed),
+              let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlHostAllowed) else {
             return "Invalid IP"
         }
-        let (data, _) = try await URLSession.shared.data(from: url)
-        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+
+        // Primary: authoritative RIPE Stat RIR-Geo + prefix overview
+        if let url = URL(string: "https://stat.ripe.net/data/rir-geo/data.json?resource=\(encoded)"),
+           let (data, response) = try? await URLSession.shared.data(from: url),
+           let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let dataObj = obj["data"] as? [String: Any],
+           let located = dataObj["located_resources"] as? [[String: Any]],
+           let first = located.first,
+           let code = (first["location"] as? String)?.uppercased(), code.count == 2 {
+            let country = Locale.current.localizedString(forRegionCode: code) ?? code
+            let prefix = first["resource"] as? String
+            let flag = CountryGeoInfo.flag(for: code)
+            return [ "\(flag) \(country) (\(code))", prefix ].compactMap { $0 }.joined(separator: " · ")
+        }
+
+        guard let url = URL(string: "https://ipwho.is/\(encoded)") else {
+            return "Invalid IP"
+        }
+        let (data, response) = try await URLSession.shared.data(from: url)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return "No data"
         }
-        if (obj["status"] as? String) != "success" {
+        if (obj["success"] as? Bool) != true {
             return obj["message"] as? String ?? "Lookup failed"
         }
+        let conn = obj["connection"] as? [String: Any]
         let parts = [
             obj["country"] as? String,
-            obj["regionName"] as? String,
+            obj["region"] as? String,
             obj["city"] as? String,
-            obj["isp"] as? String,
-            obj["org"] as? String,
+            conn?["isp"] as? String,
+            conn?["org"] as? String,
         ].compactMap { $0 }.filter { !$0.isEmpty }
         return parts.joined(separator: " · ")
     }

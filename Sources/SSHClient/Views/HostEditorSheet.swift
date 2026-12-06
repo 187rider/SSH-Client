@@ -6,9 +6,11 @@ struct HostEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject var store: AppStore
     @EnvironmentObject var trustService: HostKeyTrustService
+    @EnvironmentObject var lockService: SecurityLockService
     @Environment(\.colorScheme) private var scheme
 
     let existingHost: SSHHost?
+    @State private var saveErrorMessage: String?
 
     enum Tab: String, CaseIterable, Identifiable {
         case host = "Host"
@@ -241,9 +243,16 @@ struct HostEditorSheet: View {
                             }
                         }
                         Spacer()
+                        if let saveErrorMessage {
+                            Text(saveErrorMessage)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .lineLimit(2)
+                        }
                         Button {
-                            save()
-                            dismiss()
+                            if save() {
+                                dismiss()
+                            }
                         } label: {
                             Label("Done", systemImage: "externaldrive.fill")
                         }
@@ -265,6 +274,12 @@ struct HostEditorSheet: View {
         }
         .frame(width: 720, height: 560)
         .onAppear(perform: loadExisting)
+        .onChange(of: lockService.isLocked) { _, locked in
+            if locked {
+                showAddKeychainEntrySheet = false
+                dismiss()
+            }
+        }
         .sheet(isPresented: $showAddKeychainEntrySheet) {
             KeychainEntryEditorSheet(existingEntry: nil) { created in
                 selectedKeychainEntryId = created.id
@@ -940,6 +955,7 @@ struct HostEditorSheet: View {
         testedBanner = ""
         testedSupported = ""
 
+        let isEphemeralDraft = (existingHost == nil)
         let draftId = existingHost?.id ?? UUID()
         if !useKeychainAccess && authChoice == .publicKey && selectedVaultKeyId == nil {
             let normPriv = privateKeyText.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -957,6 +973,11 @@ struct HostEditorSheet: View {
         let trust = HostKeyTrustService.shared
 
         Task {
+            defer {
+                if isEphemeralDraft {
+                    KeychainService.shared.deleteAllHostSecrets(for: draftId)
+                }
+            }
             do {
                 let client = try await SSHConnectionFactory.connect(
                     host: draft,
@@ -1051,28 +1072,41 @@ struct HostEditorSheet: View {
         }
     }
 
-    private func save() {
+    private func save() -> Bool {
+        saveErrorMessage = nil
         let hostId = existingHost?.id ?? UUID()
-        KeychainService.shared.saveProxyPassword(proxyPassword, key: hostId.uuidString)
+        guard KeychainService.shared.saveProxyPassword(proxyPassword, key: hostId.uuidString) else {
+            saveErrorMessage = "Could not save proxy password to Keychain (app may be locked)."
+            return false
+        }
         if !useKeychainAccess && authChoice == .publicKey && selectedVaultKeyId == nil {
             let normPriv = privateKeyText.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             let normPub = publicKeyText.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            KeychainService.shared.saveHostInlineKey(
+            guard KeychainService.shared.saveHostInlineKey(
                 privateKey: normPriv,
                 publicKey: normPub,
                 passphrase: keyPassphrase,
                 for: hostId
-            )
+            ) else {
+                saveErrorMessage = "Could not save inline SSH key to Keychain (app may be locked)."
+                return false
+            }
         }
         let updated = buildDraftHost(id: hostId)
         let passwordToSave: String? = (!useKeychainAccess && (authChoice == .password || authChoice == .keyboardInteractive))
             ? password
             : nil
+        let saved: Bool
         if existingHost == nil {
-            store.addHost(updated, password: passwordToSave)
+            saved = store.addHost(updated, password: passwordToSave)
         } else {
-            store.updateHost(updated, password: passwordToSave)
+            saved = store.updateHost(updated, password: passwordToSave)
         }
+        if !saved {
+            saveErrorMessage = "Could not save host password to Keychain (app may be locked)."
+            return false
+        }
+        return true
     }
 
     private func pickPrivateKeyFile() {

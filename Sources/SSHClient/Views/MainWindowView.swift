@@ -86,6 +86,14 @@ struct MainWindowView: View {
         .onChange(of: store.data.settings) { _, newSettings in
             workspace.applySettingsToAllSessions(newSettings)
         }
+        .onChange(of: lockService.isLocked) { _, locked in
+            if locked {
+                showAddHostSheet = false
+                editingHost = nil
+                showToolsSheet = false
+                showQuickConnect = false
+            }
+        }
         .simultaneousGesture(TapGesture().onEnded { lockService.recordActivity() })
         .sheet(isPresented: $showAddHostSheet) {
             HostEditorSheet(existingHost: nil)
@@ -197,6 +205,7 @@ private struct LeftIconRailView: View {
 private struct HostTreeSidebarView: View {
     @EnvironmentObject var store: AppStore
     @EnvironmentObject var workspace: WorkspaceManager
+    @ObservedObject private var geo = CountryGeoService.shared
     @Environment(\.colorScheme) private var scheme
 
     @Binding var searchText: String
@@ -208,6 +217,13 @@ private struct HostTreeSidebarView: View {
     @State private var expandLAN = true
     @State private var expandPublic = true
     @State private var expandedGroups: Set<UUID> = []
+    @State private var collapsedCountries: Set<String> = []
+
+    private struct CountryBucket: Identifiable {
+        var id: String { info.countryCode }
+        let info: CountryGeoInfo
+        let hosts: [SSHHost]
+    }
 
     private var matchingHosts: [SSHHost] {
         store.data.hosts.filter { h in
@@ -225,6 +241,31 @@ private struct HostTreeSidebarView: View {
 
     private var publicHosts: [SSHHost] {
         matchingHosts.filter { $0.groupId == nil && !IPClassifier.classify($0.host).isLocal }
+    }
+
+    private var countryBuckets: [CountryBucket] {
+        var map: [String: (info: CountryGeoInfo, hosts: [SSHHost])] = [:]
+        for host in publicHosts {
+            guard let info = geo.info(for: host.host) else { continue }
+            if var existing = map[info.countryCode] {
+                existing.hosts.append(host)
+                map[info.countryCode] = existing
+            } else {
+                map[info.countryCode] = (info, [host])
+            }
+        }
+        return map.values
+            .map { CountryBucket(info: $0.info, hosts: $0.hosts) }
+            .sorted { lhs, rhs in
+                if lhs.hosts.count != rhs.hosts.count {
+                    return lhs.hosts.count > rhs.hosts.count
+                }
+                return lhs.info.localizedName.localizedStandardCompare(rhs.info.localizedName) == .orderedAscending
+            }
+    }
+
+    private var unresolvedPublicHosts: [SSHHost] {
+        publicHosts.filter { geo.info(for: $0.host) == nil }
     }
 
     var body: some View {
@@ -332,20 +373,46 @@ private struct HostTreeSidebarView: View {
                         }
                     }
 
-                    // Ungrouped Public / Cloud hosts
-                    if store.data.settings.showIPGroups && !publicHosts.isEmpty {
-                        SidebarTreeGroupHeader(
-                            title: "Public",
-                            icon: "globe",
-                            iconColor: .green,
-                            count: publicHosts.count,
-                            isExpanded: $expandPublic
-                        ) {
-                            ForEach(publicHosts) { host in
-                                SidebarHostRow(host: host, editingHost: $editingHost)
+                    // Public hosts grouped by Country with Flag icons
+                    if store.data.settings.showIPGroups {
+                        ForEach(countryBuckets) { bucket in
+                            SidebarTreeGroupHeader(
+                                title: bucket.info.localizedName,
+                                icon: "globe",
+                                iconColor: .green,
+                                flagEmoji: bucket.info.flagEmoji,
+                                count: bucket.hosts.count,
+                                isExpanded: Binding(
+                                    get: { !collapsedCountries.contains(bucket.info.countryCode) },
+                                    set: { isOpen in
+                                        if isOpen {
+                                            collapsedCountries.remove(bucket.info.countryCode)
+                                        } else {
+                                            collapsedCountries.insert(bucket.info.countryCode)
+                                        }
+                                    }
+                                )
+                            ) {
+                                ForEach(bucket.hosts) { host in
+                                    SidebarHostRow(host: host, editingHost: $editingHost)
+                                }
                             }
                         }
-                    } else if !store.data.settings.showIPGroups {
+
+                        if !unresolvedPublicHosts.isEmpty {
+                            SidebarTreeGroupHeader(
+                                title: "Public",
+                                icon: "globe",
+                                iconColor: .green,
+                                count: unresolvedPublicHosts.count,
+                                isExpanded: $expandPublic
+                            ) {
+                                ForEach(unresolvedPublicHosts) { host in
+                                    SidebarHostRow(host: host, editingHost: $editingHost)
+                                }
+                            }
+                        }
+                    } else {
                         ForEach(matchingHosts.filter { $0.groupId == nil }) { host in
                             SidebarHostRow(host: host, editingHost: $editingHost)
                         }
@@ -356,6 +423,12 @@ private struct HostTreeSidebarView: View {
             }
         }
         .background(AppPalette.sidebar(scheme).opacity(store.data.settings.translucentWindow ? 0.55 : 1.0))
+        .onAppear {
+            geo.resolveIfNeeded(for: store.data.hosts)
+        }
+        .onChange(of: store.data.hosts.map(\.host)) { _, _ in
+            geo.resolveIfNeeded(for: store.data.hosts)
+        }
     }
 }
 
@@ -363,6 +436,7 @@ private struct SidebarTreeGroupHeader<Content: View>: View {
     let title: String
     let icon: String
     let iconColor: Color
+    var flagEmoji: String? = nil
     let count: Int
     @Binding var isExpanded: Bool
     @ViewBuilder let content: () -> Content
@@ -377,12 +451,20 @@ private struct SidebarTreeGroupHeader<Content: View>: View {
                         .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(.secondary)
                         .frame(width: 10)
-                    Image(systemName: icon)
-                        .font(.caption)
-                        .foregroundStyle(iconColor)
+                    if let flagEmoji {
+                        Text(flagEmoji)
+                            .font(.system(size: 14))
+                            .frame(width: 18, alignment: .center)
+                    } else {
+                        Image(systemName: icon)
+                            .font(.caption)
+                            .foregroundStyle(iconColor)
+                            .frame(width: 18, alignment: .center)
+                    }
                     Text(title)
                         .font(.subheadline.weight(.medium))
                         .lineLimit(1)
+                        .truncationMode(.head)
                     Spacer()
                     Text("\(count)")
                         .font(.caption2)
@@ -860,7 +942,9 @@ private struct TerminalActionTelemetryBar: View {
                 .help("Reconnect Terminal")
 
                 if let host = desktop.host {
-                    Text(IPClassifier.classify(host.host).badge)
+                    let country = CountryGeoService.shared.info(for: host.host)
+                    let badgeText = country.map { "\($0.flagEmoji) \($0.countryCode)" } ?? IPClassifier.classify(host.host).badge
+                    Text(badgeText)
                         .font(.system(size: 10, weight: .semibold))
                         .fixedSize()
                         .padding(.horizontal, 6)
@@ -1085,23 +1169,220 @@ private struct MonitorBannerStatsView: View {
 
 private struct EmptyWorkspaceView: View {
     @EnvironmentObject var workspace: WorkspaceManager
+    @Environment(\.colorScheme) private var scheme
     @Binding var showAddHostSheet: Bool
     @Binding var showQuickConnect: Bool
 
+    @State private var isHovering = false
+    @State private var normX: CGFloat = 0
+    @State private var normY: CGFloat = 0
+    @State private var isPressed = false
+    @State private var tapCount = 0
+    @State private var lastTapTime: Date = .distantPast
+    @State private var showVersionModal = false
+
+    private let iconSize: CGFloat = 112
+
     var body: some View {
-        ContentUnavailableView {
-            Label("Select a Server", systemImage: "desktopcomputer")
-        } description: {
-            Text("Click any server in the left sidebar to launch its Terminal, SFTP browser, and live Monitor together.")
-        } actions: {
-            Button("Quick Connect") { showQuickConnect = true }
-                .buttonStyle(.borderedProminent)
-            Button("Add Host") { showAddHostSheet = true }
-                .buttonStyle(.bordered)
-            Button("Local Shell") { workspace.openLocalDesktopSession() }
-                .buttonStyle(.bordered)
+        VStack(spacing: 18) {
+            ZStack {
+                // Base dark navy-charcoal squircle
+                RoundedRectangle(cornerRadius: 25, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.06, green: 0.09, blue: 0.16),
+                                Color(red: 0.03, green: 0.05, blue: 0.10),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+
+                // Dynamic cursor-tracking specular sheen
+                RoundedRectangle(cornerRadius: 25, style: .continuous)
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                Color.white.opacity(isHovering ? 0.18 : 0.05),
+                                Color.clear,
+                            ],
+                            center: UnitPoint(
+                                x: 0.5 + Double(normX) * 0.42,
+                                y: 0.5 + Double(normY) * 0.42
+                            ),
+                            startRadius: 4,
+                            endRadius: 88
+                        )
+                    )
+
+                // Floating inner emblem (parallax depth layer)
+                HStack(spacing: 8) {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(Color.white)
+                        .frame(width: 18, height: 34)
+                        .shadow(color: .black.opacity(0.45), radius: 3, x: -normX * 2, y: 2 - normY * 2)
+
+                    HStack(spacing: 5) {
+                        Circle().fill(Color(red: 1.0, green: 0.36, blue: 0.34)).frame(width: 10, height: 10)
+                        Circle().fill(Color(red: 1.0, green: 0.78, blue: 0.24)).frame(width: 10, height: 10)
+                        Circle().fill(Color(red: 0.22, green: 0.84, blue: 0.42)).frame(width: 10, height: 10)
+                    }
+                    .padding(.top, 18)
+                    .shadow(color: .black.opacity(0.4), radius: 2, x: -normX * 2.5, y: 2 - normY * 2.5)
+                }
+                .offset(x: normX * 7, y: normY * 7)
+
+                // Crisp subtle rim highlight
+                RoundedRectangle(cornerRadius: 25, style: .continuous)
+                    .stroke(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(isHovering ? 0.26 : 0.12),
+                                Color.white.opacity(0.04),
+                            ],
+                            startPoint: UnitPoint(x: 0.5 + Double(normX) * 0.5, y: 0.5 + Double(normY) * 0.5),
+                            endPoint: UnitPoint(x: 0.5 - Double(normX) * 0.5, y: 0.5 - Double(normY) * 0.5)
+                        ),
+                        lineWidth: 1
+                    )
+            }
+            .frame(width: iconSize, height: iconSize)
+            .shadow(
+                color: Color.black.opacity(scheme == .dark ? 0.55 : 0.22),
+                radius: isHovering ? 22 : 14,
+                x: -normX * 10,
+                y: (isHovering ? 12 : 8) - normY * 8
+            )
+            .scaleEffect(isPressed ? 0.95 : (isHovering ? 1.04 : 1.0))
+            .rotation3DEffect(.degrees(-Double(normY) * 18), axis: (x: 1, y: 0, z: 0), perspective: 0.48)
+            .rotation3DEffect(.degrees(Double(normX) * 18), axis: (x: 0, y: 1, z: 0), perspective: 0.48)
+            .animation(.spring(response: 0.22, dampingFraction: 0.72), value: normX)
+            .animation(.spring(response: 0.22, dampingFraction: 0.72), value: normY)
+            .animation(.spring(response: 0.22, dampingFraction: 0.72), value: isHovering)
+            .animation(.spring(response: 0.16, dampingFraction: 0.65), value: isPressed)
+            .contentShape(RoundedRectangle(cornerRadius: 25, style: .continuous))
+            .onContinuousHover(coordinateSpace: .local) { phase in
+                switch phase {
+                case .active(let location):
+                    isHovering = true
+                    let nx = ((location.x / iconSize) - 0.5) * 2.0
+                    let ny = ((location.y / iconSize) - 0.5) * 2.0
+                    normX = max(-1, min(1, nx))
+                    normY = max(-1, min(1, ny))
+                case .ended:
+                    isHovering = false
+                    normX = 0
+                    normY = 0
+                }
+            }
+            .onTapGesture {
+                handleIconClick()
+            }
+
+            Text("Welcome to SSH Client")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(.primary.opacity(0.92))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .sheet(isPresented: $showVersionModal) {
+            VersionInfoModalView()
+        }
+    }
+
+    private func handleIconClick() {
+        isPressed = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
+            isPressed = false
+        }
+
+        let now = Date()
+        if now.timeIntervalSince(lastTapTime) > 3.5 {
+            tapCount = 1
+        } else {
+            tapCount += 1
+        }
+        lastTapTime = now
+
+        if tapCount >= 7 {
+            tapCount = 0
+            showVersionModal = true
+        }
+    }
+}
+
+private struct VersionInfoModalView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+
+    private var shortVersion: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0"
+    }
+
+    private var buildNumber: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "1"
+    }
+
+    private var bundleIdentifier: String {
+        Bundle.main.bundleIdentifier ?? "com.187rider.ssh-client"
+    }
+
+    var body: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.06, green: 0.09, blue: 0.16),
+                                Color(red: 0.03, green: 0.05, blue: 0.10),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 68, height: 68)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                    )
+
+                HStack(spacing: 5) {
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .fill(Color.white)
+                        .frame(width: 11, height: 21)
+                    HStack(spacing: 3.5) {
+                        Circle().fill(Color(red: 1.0, green: 0.36, blue: 0.34)).frame(width: 6.5, height: 6.5)
+                        Circle().fill(Color(red: 1.0, green: 0.78, blue: 0.24)).frame(width: 6.5, height: 6.5)
+                        Circle().fill(Color(red: 0.22, green: 0.84, blue: 0.42)).frame(width: 6.5, height: 6.5)
+                    }
+                    .padding(.top, 11)
+                }
+            }
+
+            VStack(spacing: 4) {
+                Text("SSH Client")
+                    .font(.title3.bold())
+                Text("Version \(shortVersion) (\(buildNumber))")
+                    .font(.system(.callout, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Text(bundleIdentifier)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+
+            Button("OK") {
+                dismiss()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(AppPalette.accent)
+            .keyboardShortcut(.defaultAction)
+            .frame(minWidth: 96)
+            .padding(.top, 4)
+        }
+        .padding(24)
+        .frame(width: 300)
+        .background(AppPalette.canvas(scheme))
     }
 }
 
@@ -1276,6 +1557,7 @@ struct HostKeyPromptOverlay: View {
 
 struct AppLockOverlayView: View {
     @EnvironmentObject var lockService: SecurityLockService
+    @EnvironmentObject var store: AppStore
 
     var body: some View {
         ZStack {
@@ -1284,14 +1566,16 @@ struct AppLockOverlayView: View {
                 .ignoresSafeArea()
 
             VStack(spacing: 16) {
-                Image(systemName: "touchid")
+                Image(systemName: store.data.settings.biometricsOnlyLock ? "touchid" : "lock.shield.fill")
                     .font(.system(size: 54))
                     .foregroundStyle(AppPalette.accent)
 
-                Text("SSHClient Locked")
+                Text("SSH Client Locked")
                     .font(.title2.bold())
 
-                Text("Authenticate with Touch ID or your macOS password to resume active sessions.")
+                Text(store.data.settings.biometricsOnlyLock
+                     ? "Authenticate with Touch ID to unlock SSH Client."
+                     : "Authenticate with Touch ID or your macOS password to unlock SSH Client.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -1312,6 +1596,5 @@ struct AppLockOverlayView: View {
             .clipShape(RoundedRectangle(cornerRadius: 16))
             .shadow(radius: 20)
         }
-        .onAppear { lockService.unlock() }
     }
 }

@@ -4,10 +4,12 @@ import UniformTypeIdentifiers
 
 struct KeysView: View {
     @EnvironmentObject var store: AppStore
+    @EnvironmentObject var lockService: SecurityLockService
 
     @State private var showGenerateSheet = false
     @State private var showImportSheet = false
     @State private var viewingKey: SSHKeyItem?
+    @State private var authErrorMessage: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -30,6 +32,22 @@ struct KeysView: View {
             .padding(14)
 
             Divider()
+
+            if let authErrorMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(authErrorMessage)
+                        .font(.caption)
+                    Spacer()
+                    Button("Dismiss") { self.authErrorMessage = nil }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.12))
+            }
 
             if store.data.keys.isEmpty {
                 ContentUnavailableView {
@@ -72,7 +90,17 @@ struct KeysView: View {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(key.publicKey, forType: .string)
                             }
-                            Button("View") { viewingKey = key }
+                            Button("View") {
+                                authErrorMessage = nil
+                                Task {
+                                    let res = await lockService.authenticate(reason: "View SSH Private Key \"\(key.name)\"")
+                                    if res.success {
+                                        viewingKey = key
+                                    } else if let msg = res.errorMessage {
+                                        authErrorMessage = msg
+                                    }
+                                }
+                            }
                             Button("Delete", role: .destructive) {
                                 store.deleteKey(key)
                             }
@@ -90,6 +118,13 @@ struct KeysView: View {
         }
         .sheet(item: $viewingKey) { key in
             KeyDetailSheet(key: key)
+        }
+        .onChange(of: lockService.isLocked) { _, locked in
+            if locked {
+                viewingKey = nil
+                showGenerateSheet = false
+                showImportSheet = false
+            }
         }
     }
 }
@@ -158,7 +193,11 @@ struct KeyGeneratorSheet: View {
                     fingerprint: pair.fingerprint,
                     hasPassphrase: !passphrase.isEmpty
                 )
-                store.addKey(item, privateKey: pair.privateKey, passphrase: passphrase.isEmpty ? nil : passphrase)
+                guard store.addKey(item, privateKey: pair.privateKey, passphrase: passphrase.isEmpty ? nil : passphrase) else {
+                    errorMessage = "Could not save SSH key to Keychain (app may be locked)."
+                    isGenerating = false
+                    return
+                }
                 dismiss()
             } catch {
                 errorMessage = error.localizedDescription
@@ -243,7 +282,10 @@ private struct ImportKeySheet: View {
                     fingerprint: info.fingerprint,
                     hasPassphrase: !passphrase.isEmpty
                 )
-                store.addKey(item, privateKey: privateKeyText, passphrase: passphrase.isEmpty ? nil : passphrase)
+                guard store.addKey(item, privateKey: privateKeyText, passphrase: passphrase.isEmpty ? nil : passphrase) else {
+                    errorMessage = "Could not save imported SSH key to Keychain (app may be locked)."
+                    return
+                }
                 dismiss()
             } catch {
                 errorMessage = error.localizedDescription

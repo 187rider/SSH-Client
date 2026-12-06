@@ -49,14 +49,16 @@ final class SyncService: ObservableObject {
         if FileManager.default.fileExists(atPath: fileURL.path) {
             do {
                 let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+                let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                guard size <= 10 * 1024 * 1024 else {
+                    lastSyncStatus = "Sync error: file exceeds 10 MB limit."
+                    return
+                }
                 let remoteMod = attrs[.modificationDate] as? Date ?? .distantPast
                 if let last = lastSyncDate, remoteMod > last {
                     let raw = try Data(contentsOf: fileURL)
                     let decoded = try JSONDecoder().decode(AppData.self, from: raw)
-                    store.suppressAutoSync = true
-                    store.data = decoded
-                    store.persistNow()
-                    store.suppressAutoSync = false
+                    applyPulledStateSafely(decoded, to: store)
                     lastSyncDate = Date()
                     lastSyncStatus = "Pulled newer state from \(folderURL.lastPathComponent)"
                     return
@@ -74,16 +76,35 @@ final class SyncService: ObservableObject {
         guard !folderPath.isEmpty else { return }
         let fileURL = URL(fileURLWithPath: folderPath, isDirectory: true).appendingPathComponent(syncFilename)
         do {
+            let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            guard size <= 10 * 1024 * 1024 else {
+                lastSyncStatus = "Pull failed: sync file exceeds 10 MB limit."
+                return
+            }
             let raw = try Data(contentsOf: fileURL)
             let decoded = try JSONDecoder().decode(AppData.self, from: raw)
-            store.suppressAutoSync = true
-            store.data = decoded
-            store.persistNow()
-            store.suppressAutoSync = false
+            applyPulledStateSafely(decoded, to: store)
             lastSyncDate = Date()
             lastSyncStatus = "Restored from sync file."
         } catch {
             lastSyncStatus = "Pull failed: \(error.localizedDescription)"
         }
+    }
+
+    /// Prevents an untrusted sync file from silently replacing existing pinned SSH host keys.
+    private func applyPulledStateSafely(_ incoming: AppData, to store: AppStore) {
+        var merged = incoming
+        let existingPins = Dictionary(uniqueKeysWithValues: store.data.knownHosts.map { ($0.hostPort, $0) })
+        var safeKnownHosts = store.data.knownHosts
+        for entry in incoming.knownHosts where existingPins[entry.hostPort] == nil {
+            safeKnownHosts.append(entry)
+        }
+        merged.knownHosts = safeKnownHosts
+
+        store.suppressAutoSync = true
+        store.data = merged
+        store.persistNow()
+        store.suppressAutoSync = false
     }
 }

@@ -153,6 +153,7 @@ final class WorkspaceManager: ObservableObject {
     }
 
     private func connectDesktopSharedSession(_ desktop: DesktopHostSession, passwordOverride: String?) {
+        guard !SecurityLockService.isCurrentlyLocked else { return }
         guard let oldHost = desktop.host else { return }
         let host = AppStore.shared.data.hosts.first(where: { $0.id == oldHost.id }) ?? oldHost
         desktop.host = host
@@ -346,6 +347,7 @@ final class WorkspaceManager: ObservableObject {
     // MARK: - Split Panes
 
     func splitFocusedPane(axis: SplitAxis) {
+        guard !SecurityLockService.isCurrentlyLocked else { return }
         guard let ds = activeDesktopSession else { return }
         let targetId = focusedSessionId ?? ds.terminalNode.allSessionIds.first
         guard let targetId else { return }

@@ -186,13 +186,15 @@ final class ServerMonitorController: ObservableObject, Identifiable {
     }
 
     func killProcess(pid: Int) {
+        guard !SecurityLockService.isCurrentlyLocked else { return }
         Task.detached { [weak self] in
-            guard let client = self?.sshClient else { return }
+            guard !SecurityLockService.isCurrentlyLocked, let client = self?.sshClient else { return }
             _ = try? await client.executeCommand("kill -TERM \(pid)")
         }
     }
 
     nonisolated private func pollOnce(client: SSHClient) async {
+        guard !SecurityLockService.isCurrentlyLocked else { return }
         let script = """
         echo "===HOST==="; hostname; uname -srm; sshd -V 2>&1 | head -n 1 || true
         echo "===CPUINFO==="; grep -m1 'model name' /proc/cpuinfo 2>/dev/null || grep -m1 'Model' /proc/cpuinfo 2>/dev/null || uname -m; grep -E 'cpu MHz' /proc/cpuinfo 2>/dev/null | head -n 16 || true
