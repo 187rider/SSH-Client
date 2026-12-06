@@ -1,7 +1,7 @@
 import Foundation
 @preconcurrency import Citadel
 
-enum RailMode: String, CaseIterable, Identifiable, Sendable {
+enum RailMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case desktop = "Desktop"
     case terminal = "Terminal"
     case sftp = "SFTP"

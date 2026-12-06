@@ -498,6 +498,7 @@ struct TerminalSettings: Codable, Equatable, Sendable {
     var quaternaryPaneRole: DesktopPaneRole = .sftp
     var showHostSidebar: Bool = true
     var showRightInspector: Bool = true
+    var lastRailMode: RailMode = .desktop
     var requireBiometricLock: Bool = false
     var biometricsOnlyLock: Bool = false
     var autoLockMinutes: Int = 0
@@ -564,6 +565,7 @@ struct TerminalSettings: Codable, Equatable, Sendable {
         quaternaryPaneRole = try c.decodeIfPresent(DesktopPaneRole.self, forKey: .quaternaryPaneRole) ?? .sftp
         showHostSidebar = try c.decodeIfPresent(Bool.self, forKey: .showHostSidebar) ?? true
         showRightInspector = try c.decodeIfPresent(Bool.self, forKey: .showRightInspector) ?? true
+        lastRailMode = try c.decodeIfPresent(RailMode.self, forKey: .lastRailMode) ?? .desktop
         requireBiometricLock = try c.decodeIfPresent(Bool.self, forKey: .requireBiometricLock) ?? false
         biometricsOnlyLock = try c.decodeIfPresent(Bool.self, forKey: .biometricsOnlyLock) ?? false
         autoLockMinutes = try c.decodeIfPresent(Int.self, forKey: .autoLockMinutes) ?? 0

@@ -26,8 +26,14 @@ enum SidebarSection: String, CaseIterable, Identifiable {
 @MainActor
 final class WorkspaceManager: ObservableObject {
     static let shared = WorkspaceManager()
+    private static let railModeDefaultsKey = "com.187rider.ssh-client.lastRailMode"
 
-    @Published var railMode: RailMode = .desktop
+    @Published var railMode: RailMode = .desktop {
+        didSet {
+            guard railMode != oldValue else { return }
+            Self.persistRailMode(railMode)
+        }
+    }
     @Published var desktopSessions: [DesktopHostSession] = []
     @Published var activeDesktopSessionId: UUID?
 
@@ -44,7 +50,23 @@ final class WorkspaceManager: ObservableObject {
     @Published var showSnippetsDrawer: Bool = false
     @Published var showSearchBar: Bool = false
 
-    private init() {}
+    private init() {
+        if let savedRaw = UserDefaults.standard.string(forKey: Self.railModeDefaultsKey),
+           let restored = RailMode(rawValue: savedRaw) {
+            self.railMode = restored
+        } else {
+            self.railMode = AppStore.shared.data.settings.lastRailMode
+        }
+    }
+
+    private static func persistRailMode(_ mode: RailMode) {
+        UserDefaults.standard.set(mode.rawValue, forKey: railModeDefaultsKey)
+        UserDefaults.standard.synchronize()
+        if AppStore.shared.data.settings.lastRailMode != mode {
+            AppStore.shared.data.settings.lastRailMode = mode
+            AppStore.shared.persistNow()
+        }
+    }
 
     var activeDesktopSession: DesktopHostSession? {
         if let activeDesktopSessionId, let match = desktopSessions.first(where: { $0.id == activeDesktopSessionId }) {
@@ -94,6 +116,7 @@ final class WorkspaceManager: ObservableObject {
             activeDesktopSessionId = existing.id
             focusedSessionId = existing.terminalNode.allSessionIds.first
             if let mode = switchToMode { railMode = mode }
+            if railMode == .docker { existing.startDockerIfNeeded() }
             if let primary = existing.terminalNode.allSessionIds.first.flatMap({ sessions[$0] }) {
                 switch primary.state {
                 case .failed, .disconnected:
@@ -149,6 +172,9 @@ final class WorkspaceManager: ObservableObject {
         }
 
         connectDesktopSharedSession(desktop, passwordOverride: passwordOverride)
+        if railMode == .docker {
+            desktop.startDockerIfNeeded()
+        }
         return desktop
     }
 
