@@ -944,6 +944,15 @@ private struct TerminalActionTelemetryBar: View {
                 }
                 .help("Reconnect Terminal")
 
+                Button {
+                    SecurityLockService.shared.lockNow()
+                } label: {
+                    Image(systemName: "lock")
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .help("Lock App (Cmd+Shift+L)")
+
                 if let host = desktop.host {
                     let country = CountryGeoService.shared.info(for: host.host)
                     let badgeText = country.map { "\($0.flagEmoji) \($0.countryCode)" } ?? IPClassifier.classify(host.host).badge
