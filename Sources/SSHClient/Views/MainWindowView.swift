@@ -20,28 +20,76 @@ struct MainWindowView: View {
     var body: some View {
         ZStack {
             HStack(spacing: 0) {
-                // Column 1: Far-Left 44pt Icon Rail
-                LeftIconRailView(
-                    showAddHostSheet: $showAddHostSheet,
-                    showToolsSheet: $showToolsSheet
-                )
-                .frame(width: 46)
+                // Unified Left Sidebar (Icon Rail + Collapsible Host Tree)
+                VStack(spacing: 0) {
+                    // Shared Titlebar Strip beside macOS Traffic Lights
+                    HStack(spacing: 0) {
+                        if store.data.settings.showHostSidebar {
+                            Spacer().frame(width: 78)
 
-                Rectangle().fill(AppPalette.border(scheme)).frame(width: 1)
+                            Button {
+                                store.data.settings.showHostSidebar.toggle()
+                            } label: {
+                                Image(systemName: "sidebar.leading")
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 28, height: 28)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Toggle Host Sidebar")
 
-                // Column 2: Collapsible Host Tree Sidebar
-                if store.data.settings.showHostSidebar {
-                    HostTreeSidebarView(
-                        searchText: $hostSearch,
-                        showAddHostSheet: $showAddHostSheet,
-                        editingHost: $editingHost,
-                        showQuickConnect: $showQuickConnect
-                    )
-                    .frame(width: 220)
-                    .clipped()
+                            WindowDragArea()
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    Rectangle().fill(AppPalette.border(scheme)).frame(width: 1)
+                            Menu {
+                                Button("New Host…") { showAddHostSheet = true }
+                                Button("Quick Connect…") { showQuickConnect = true }
+                                Button("Local Shell") { workspace.openLocalDesktopSession() }
+                                Divider()
+                                Button("Import ~/.ssh/config") { _ = store.importSSHConfig() }
+                            } label: {
+                                Image(systemName: "plus.circle")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .padding(.trailing, 10)
+                        } else {
+                            WindowDragArea()
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                    }
+                    .frame(height: 40)
+
+                    HStack(spacing: 0) {
+                        // Far-Left 46pt Icon Rail
+                        LeftIconRailView(
+                            showAddHostSheet: $showAddHostSheet,
+                            showToolsSheet: $showToolsSheet
+                        )
+                        .frame(width: 46)
+
+                        // Collapsible Host Tree Sidebar (unified with rail, no divider cutting traffic lights)
+                        if store.data.settings.showHostSidebar {
+                            HostTreeSidebarView(
+                                searchText: $hostSearch,
+                                showAddHostSheet: $showAddHostSheet,
+                                editingHost: $editingHost,
+                                showQuickConnect: $showQuickConnect
+                            )
+                            .frame(width: 220)
+                            .clipped()
+                        }
+                    }
                 }
+                .background(AppPalette.sidebar(scheme).opacity(store.data.settings.translucentWindow ? 0.55 : 1.0))
+
+                Rectangle()
+                    .fill(AppPalette.border(scheme))
+                    .frame(width: 1)
+                    .padding(.top, store.data.settings.showHostSidebar ? 0 : 40)
 
                 // Column 3: Center Workspace (Desktop / Terminal / SFTP / Docker)
                 CenterWorkspaceView(
@@ -140,8 +188,7 @@ private struct LeftIconRailView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            // Leave room below macOS traffic lights
-            Spacer().frame(height: 36)
+            Spacer().frame(height: 4)
 
             ForEach(RailMode.allCases) { mode in
                 let active = workspace.railMode == mode
@@ -199,7 +246,6 @@ private struct LeftIconRailView: View {
             .help("Settings (Cmd+,)")
             .padding(.bottom, 10)
         }
-        .background(AppPalette.rail(scheme).opacity(store.data.settings.translucentWindow ? 0.55 : 1.0))
     }
 }
 
@@ -273,40 +319,6 @@ private struct HostTreeSidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Top Bar beside traffic lights (sidebar toggle button)
-            HStack {
-                Spacer().frame(width: 66)
-                Button {
-                    store.data.settings.showHostSidebar.toggle()
-                } label: {
-                    Image(systemName: "sidebar.leading")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 26)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Toggle Host Sidebar")
-
-                Spacer()
-
-                Menu {
-                    Button("New Host…") { showAddHostSheet = true }
-                    Button("Quick Connect…") { showQuickConnect = true }
-                    Button("Local Shell") { workspace.openLocalDesktopSession() }
-                    Divider()
-                    Button("Import ~/.ssh/config") { _ = store.importSSHConfig() }
-                } label: {
-                    Image(systemName: "plus.circle")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .padding(.trailing, 8)
-            }
-            .frame(height: 36)
-
             // Search Field
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
@@ -322,6 +334,7 @@ private struct HostTreeSidebarView: View {
             .overlay(RoundedRectangle(cornerRadius: 7).stroke(AppPalette.border(scheme), lineWidth: 1))
             .clipShape(RoundedRectangle(cornerRadius: 7))
             .padding(.horizontal, 10)
+            .padding(.top, 4)
             .padding(.bottom, 8)
 
             ScrollView {
@@ -425,7 +438,6 @@ private struct HostTreeSidebarView: View {
                 .padding(.bottom, 12)
             }
         }
-        .background(AppPalette.sidebar(scheme).opacity(store.data.settings.translucentWindow ? 0.55 : 1.0))
         .onAppear {
             geo.resolveIfNeeded(for: store.data.hosts)
         }
@@ -579,13 +591,14 @@ private struct CenterWorkspaceView: View {
             // Top Mode Header + Controls (Draggable Titlebar)
             HStack(spacing: 10) {
                 if !store.data.settings.showHostSidebar {
-                    Spacer().frame(width: 68)
+                    Spacer().frame(width: 32)
                     Button {
                         store.data.settings.showHostSidebar = true
                     } label: {
                         Image(systemName: "sidebar.leading")
+                            .font(.system(size: 14))
                             .foregroundStyle(.secondary)
-                            .frame(width: 28, height: 26)
+                            .frame(width: 28, height: 28)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -593,8 +606,8 @@ private struct CenterWorkspaceView: View {
                 }
 
                 Text(workspace.railMode.rawValue)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.primary)
 
                 WindowDragArea()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -652,7 +665,7 @@ private struct CenterWorkspaceView: View {
                 .padding(.trailing, 10)
             }
             .padding(.leading, 12)
-            .frame(height: 36)
+            .frame(height: 40)
             .background(AppPalette.tabbar(scheme))
 
             // Open Host Session Tab Strip
