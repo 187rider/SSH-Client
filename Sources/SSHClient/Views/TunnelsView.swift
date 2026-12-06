@@ -175,7 +175,7 @@ private struct TunnelEditorSheet: View {
     }
 
     private var requiresBindOptIn: Bool {
-        kind == .dynamicSOCKS5 && isNonLoopback && !allowNonLoopbackBind
+        isNonLoopback && !allowNonLoopbackBind
     }
 
     var body: some View {
@@ -205,14 +205,14 @@ private struct TunnelEditorSheet: View {
                         Label(
                             kind == .dynamicSOCKS5
                                 ? "Non-loopback SOCKS5 bind exposes an SSH relay on your network."
-                                : "Non-loopback bind exposes this port beyond localhost.",
+                                : kind == .remote
+                                    ? "Non-loopback remote bind exposes your local target to remote network peers."
+                                    : "Non-loopback local bind exposes this forwarded port on your network.",
                             systemImage: "exclamationmark.triangle.fill"
                         )
                         .font(.caption)
                         .foregroundStyle(.orange)
-                        if kind == .dynamicSOCKS5 {
-                            Toggle("Allow non-loopback SOCKS5 bind", isOn: $allowNonLoopbackBind)
-                        }
+                        Toggle("Allow non-loopback bind", isOn: $allowNonLoopbackBind)
                     }
                 }
                 if kind != .dynamicSOCKS5 {

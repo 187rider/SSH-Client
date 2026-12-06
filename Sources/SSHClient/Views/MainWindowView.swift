@@ -70,6 +70,9 @@ struct MainWindowView: View {
             )
             .background(WindowChromeConfigurator(translucent: store.data.settings.translucentWindow))
             .ignoresSafeArea(.container, edges: .top)
+            .opacity(lockService.isLocked ? 0 : 1)
+            .allowsHitTesting(!lockService.isLocked)
+            .accessibilityHidden(lockService.isLocked)
 
             if lockService.isLocked {
                 AppLockOverlayView()
@@ -1561,8 +1564,7 @@ struct AppLockOverlayView: View {
 
     var body: some View {
         ZStack {
-            Rectangle()
-                .fill(.ultraThinMaterial)
+            Color(nsColor: .windowBackgroundColor)
                 .ignoresSafeArea()
 
             VStack(spacing: 16) {

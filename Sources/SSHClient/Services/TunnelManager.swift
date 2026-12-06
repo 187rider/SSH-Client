@@ -49,6 +49,12 @@ final class TunnelManager: ObservableObject {
             states[rule.id] = RuntimeState(status: .failed("SSH Client is locked."))
             return
         }
+        if !Self.isLoopbackBind(rule.bindHost) && !rule.allowNonLoopbackBind {
+            states[rule.id] = RuntimeState(
+                status: .failed("Non-loopback \(rule.kind.rawValue) bind (\(rule.bindHost)) requires explicit opt-in in the tunnel rule.")
+            )
+            return
+        }
         guard let host = hosts.first(where: { $0.id == rule.hostId }) else {
             states[rule.id] = RuntimeState(status: .failed("Target SSH host not found."))
             return
@@ -224,6 +230,13 @@ final class TunnelManager: ObservableObject {
     // MARK: - Local Forward (-L)
 
     nonisolated private func runLocalForward(rule: PortForwardRule, client: SSHClient) async throws {
+        if !Self.isLoopbackBind(rule.bindHost) && !rule.allowNonLoopbackBind {
+            throw NSError(
+                domain: "SSHClient.Tunnel",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Non-loopback Local (-L) bind (\(rule.bindHost)) requires explicit opt-in in the tunnel rule."]
+            )
+        }
         let group = MultiThreadedEventLoopGroup.singleton
         let ruleId = rule.id
         let targetHost = rule.targetHost
@@ -314,6 +327,13 @@ final class TunnelManager: ObservableObject {
     // MARK: - Remote Forward (-R)
 
     nonisolated private func runRemoteForward(rule: PortForwardRule, client: SSHClient) async throws {
+        if !Self.isLoopbackBind(rule.bindHost) && !rule.allowNonLoopbackBind {
+            throw NSError(
+                domain: "SSHClient.Tunnel",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Non-loopback Remote (-R) bind (\(rule.bindHost)) requires explicit opt-in in the tunnel rule."]
+            )
+        }
         let ruleId = rule.id
         let localHost = rule.targetHost
         let localPort = rule.targetPort
