@@ -46,8 +46,6 @@ struct MainWindowView: View {
                                 Button("New Host…") { showAddHostSheet = true }
                                 Button("Quick Connect…") { showQuickConnect = true }
                                 Button("Local Shell") { workspace.openLocalDesktopSession() }
-                                Divider()
-                                Button("Import ~/.ssh/config") { _ = store.importSSHConfig() }
                             } label: {
                                 Image(systemName: "plus.circle")
                                     .font(.system(size: 13))
