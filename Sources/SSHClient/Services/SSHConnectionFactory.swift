@@ -161,11 +161,14 @@ enum SSHConnectionFactory {
         let keychainEntry = host.keychainEntryId.flatMap { id in
             keychainEntries.first(where: { $0.id == id })
         }
-        let authBuilders = try SSHKeyService.authenticationMethodBuilders(
-            for: host,
-            keychainEntry: keychainEntry,
-            passwordOverride: passwordOverride
-        )
+        // Load credentials off the main actor so any macOS Keychain prompt finishes cleanly before opening TCP.
+        let authBuilders = try await Task.detached(priority: .userInitiated) {
+            try SSHKeyService.authenticationMethodBuilders(
+                for: host,
+                keychainEntry: keychainEntry,
+                passwordOverride: passwordOverride
+            )
+        }.value
 
         if let jumpId = host.jumpHostId {
             guard let jumpHost = allHosts.first(where: { $0.id == jumpId }) else {
@@ -198,14 +201,15 @@ enum SSHConnectionFactory {
         }
 
         // Direct connection (optionally routed through HTTP CONNECT or SOCKS5 proxy relay)
-        let effectiveProxy: (config: ProxyConfig, password: String?)?
-        if host.proxyConfig.isConfigured {
-            effectiveProxy = (host.proxyConfig, KeychainService.shared.loadProxyPassword(key: host.id.uuidString))
-        } else if !host.skipGlobalProxy && settings.proxyEnabled && settings.globalProxy.isConfigured {
-            effectiveProxy = (settings.globalProxy, KeychainService.shared.loadProxyPassword(key: "global"))
-        } else {
-            effectiveProxy = nil
-        }
+        let effectiveProxy: (config: ProxyConfig, password: String?)? = await Task.detached(priority: .userInitiated) {
+            if host.proxyConfig.isConfigured {
+                return (host.proxyConfig, KeychainService.shared.loadProxyPassword(key: host.id.uuidString))
+            } else if !host.skipGlobalProxy && settings.proxyEnabled && settings.globalProxy.isConfigured {
+                return (settings.globalProxy, KeychainService.shared.loadProxyPassword(key: "global"))
+            } else {
+                return nil
+            }
+        }.value
 
         if let proxy = effectiveProxy {
             Task { @MainActor in
@@ -275,6 +279,8 @@ enum SSHConnectionFactory {
                 let raw = String(describing: error)
                 let isAuthRejection = raw.contains("allAuthenticationOptionsFailed")
                     || raw.contains("unsupportedPrivateKeyAuthentication")
+                    || raw.contains("Disconnected")
+                    || ((error as? IOError)?.errnoCode == ECONNRESET)
                 if hasNext && isAuthRejection {
                     Task { @MainActor in
                         SSHTraceLogService.shared.log(.auth, "Auth offer #\(idx + 1) rejected; trying next fallback")
@@ -294,14 +300,31 @@ enum SSHConnectionFactory {
     ) async throws -> SSHClient {
         let initialValidator = await trustService.validator(for: host.host, port: host.port)
         do {
-            return try await attempt(initialValidator)
+            return try await attemptWithResetRetry {
+                try await attempt(initialValidator)
+            }
         } catch let needed as HostKeyVerificationNeeded {
             let decision = await trustService.requestUserDecision(for: needed)
             guard decision != .reject else {
                 throw HostKeyRejectedError()
             }
             let trustedValidator = await trustService.validator(for: host.host, port: host.port)
-            return try await attempt(trustedValidator)
+            return try await attemptWithResetRetry {
+                try await attempt(trustedValidator)
+            }
+        }
+    }
+
+    /// Retries once on a transient initial TCP reset (errno 54 / ECONNRESET), which commonly occurs
+    /// on first launch right after macOS Keychain or Local Network privacy prompts settle.
+    private static func attemptWithResetRetry(
+        operation: () async throws -> SSHClient
+    ) async throws -> SSHClient {
+        do {
+            return try await operation()
+        } catch let ioErr as IOError where ioErr.errnoCode == ECONNRESET {
+            try? await Task.sleep(for: .milliseconds(350))
+            return try await operation()
         }
     }
 }

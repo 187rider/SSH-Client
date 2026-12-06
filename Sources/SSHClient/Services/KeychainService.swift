@@ -248,10 +248,20 @@ final class KeychainService: @unchecked Sendable {
             if let val = readKeychainItemLocked(account: account, service: serviceName, dataProtection: false) {
                 return val
             }
-            return readKeychainItemLocked(account: account, service: legacyServiceName, dataProtection: false)
+            if let legacy = readKeychainItemLocked(account: account, service: legacyServiceName, dataProtection: false) {
+                _ = writeKeychainItemLocked(secret: legacy, account: account)
+                return legacy
+            }
+            return nil
         }
-        return readKeychainItemLocked(account: account, service: serviceName, dataProtection: false)
-            ?? readKeychainItemLocked(account: account, service: legacyServiceName, dataProtection: false)
+        if let val = readKeychainItemLocked(account: account, service: serviceName, dataProtection: false) {
+            return val
+        }
+        if let legacy = readKeychainItemLocked(account: account, service: legacyServiceName, dataProtection: false) {
+            _ = writeKeychainItemLocked(secret: legacy, account: account)
+            return legacy
+        }
+        return nil
     }
 
     func delete(account: String) {
