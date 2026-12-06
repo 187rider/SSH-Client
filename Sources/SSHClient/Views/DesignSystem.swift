@@ -76,11 +76,9 @@ struct WindowChromeConfigurator: NSViewRepresentable {
         func applyWindowStyle() {
             guard let window else { return }
             if window.toolbar == nil {
-                let toolbar = NSToolbar(identifier: "SSHClientMainToolbar")
-                toolbar.showsBaselineSeparator = false
-                window.toolbar = toolbar
+                window.toolbar = NSToolbar(identifier: "SSHClientMainToolbar")
             }
-            window.toolbarStyle = .unified
+            window.toolbarStyle = .unifiedCompact
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.styleMask.insert(.fullSizeContentView)

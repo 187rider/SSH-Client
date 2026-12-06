@@ -25,7 +25,7 @@ struct MainWindowView: View {
                     // Shared Titlebar Strip beside macOS Traffic Lights
                     HStack(spacing: 0) {
                         if store.data.settings.showHostSidebar {
-                            Spacer().frame(width: 78)
+                            Spacer().frame(width: 82)
 
                             Button {
                                 store.data.settings.showHostSidebar.toggle()
@@ -61,7 +61,7 @@ struct MainWindowView: View {
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
                     }
-                    .frame(height: 40)
+                    .frame(height: 38)
 
                     HStack(spacing: 0) {
                         // Far-Left 46pt Icon Rail
@@ -84,12 +84,13 @@ struct MainWindowView: View {
                         }
                     }
                 }
+                .frame(width: store.data.settings.showHostSidebar ? 266 : 46)
                 .background(AppPalette.sidebar(scheme).opacity(store.data.settings.translucentWindow ? 0.55 : 1.0))
 
                 Rectangle()
                     .fill(AppPalette.border(scheme))
                     .frame(width: 1)
-                    .padding(.top, store.data.settings.showHostSidebar ? 0 : 40)
+                    .padding(.top, store.data.settings.showHostSidebar ? 0 : 38)
 
                 // Column 3: Center Workspace (Desktop / Terminal / SFTP / Docker)
                 CenterWorkspaceView(
@@ -591,7 +592,7 @@ private struct CenterWorkspaceView: View {
             // Top Mode Header + Controls (Draggable Titlebar)
             HStack(spacing: 10) {
                 if !store.data.settings.showHostSidebar {
-                    Spacer().frame(width: 32)
+                    Spacer().frame(width: 24)
                     Button {
                         store.data.settings.showHostSidebar = true
                     } label: {
@@ -665,7 +666,7 @@ private struct CenterWorkspaceView: View {
                 .padding(.trailing, 10)
             }
             .padding(.leading, 12)
-            .frame(height: 40)
+            .frame(height: 38)
             .background(AppPalette.tabbar(scheme))
 
             // Open Host Session Tab Strip
