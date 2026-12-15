@@ -21,10 +21,10 @@ struct MainWindowView: View {
         ZStack {
             HStack(spacing: 0) {
                 // Unified Left Sidebar (Icon Rail + Collapsible Host Tree)
-                VStack(spacing: 0) {
-                    // Shared Titlebar Strip beside macOS Traffic Lights
-                    HStack(spacing: 0) {
-                        if store.data.settings.showHostSidebar {
+                if store.data.settings.showHostSidebar {
+                    VStack(spacing: 0) {
+                        // Shared Titlebar Strip beside macOS Traffic Lights
+                        HStack(spacing: 0) {
                             Spacer().frame(width: 82)
 
                             Button {
@@ -54,23 +54,18 @@ struct MainWindowView: View {
                             .menuStyle(.borderlessButton)
                             .fixedSize()
                             .padding(.trailing, 10)
-                        } else {
-                            WindowDragArea()
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
-                    }
-                    .frame(height: 38)
+                        .frame(height: 38)
 
-                    HStack(spacing: 0) {
-                        // Far-Left 46pt Icon Rail
-                        LeftIconRailView(
-                            showAddHostSheet: $showAddHostSheet,
-                            showToolsSheet: $showToolsSheet
-                        )
-                        .frame(width: 46)
+                        HStack(spacing: 0) {
+                            // Far-Left 46pt Icon Rail
+                            LeftIconRailView(
+                                showAddHostSheet: $showAddHostSheet,
+                                showToolsSheet: $showToolsSheet
+                            )
+                            .frame(width: 46)
 
-                        // Collapsible Host Tree Sidebar (unified with rail, no divider cutting traffic lights)
-                        if store.data.settings.showHostSidebar {
+                            // Collapsible Host Tree Sidebar (unified with rail, no divider cutting traffic lights)
                             HostTreeSidebarView(
                                 searchText: $hostSearch,
                                 showAddHostSheet: $showAddHostSheet,
@@ -81,14 +76,13 @@ struct MainWindowView: View {
                             .clipped()
                         }
                     }
-                }
-                .frame(width: store.data.settings.showHostSidebar ? 266 : 46)
-                .background(AppPalette.sidebar(scheme).opacity(store.data.settings.translucentWindow ? 0.55 : 1.0))
+                    .frame(width: 266)
+                    .background(AppPalette.sidebar(scheme).opacity(store.data.settings.translucentWindow ? 0.55 : 1.0))
 
-                Rectangle()
-                    .fill(AppPalette.border(scheme))
-                    .frame(width: 1)
-                    .padding(.top, store.data.settings.showHostSidebar ? 0 : 38)
+                    Rectangle()
+                        .fill(AppPalette.border(scheme))
+                        .frame(width: 1)
+                }
 
                 // Column 3: Center Workspace (Desktop / Terminal / SFTP / Docker)
                 CenterWorkspaceView(
@@ -590,18 +584,20 @@ private struct CenterWorkspaceView: View {
             // Top Mode Header + Controls (Draggable Titlebar)
             HStack(spacing: 10) {
                 if !store.data.settings.showHostSidebar {
-                    Spacer().frame(width: 24)
-                    Button {
-                        store.data.settings.showHostSidebar = true
-                    } label: {
-                        Image(systemName: "sidebar.leading")
-                            .font(.system(size: 14))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
+                    HStack(spacing: 0) {
+                        Spacer().frame(width: 82)
+                        Button {
+                            store.data.settings.showHostSidebar = true
+                        } label: {
+                            Image(systemName: "sidebar.leading")
+                                .font(.system(size: 14))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Show Host Sidebar")
                     }
-                    .buttonStyle(.plain)
-                    .help("Show Host Sidebar")
                 }
 
                 Text(workspace.railMode.rawValue)
@@ -663,7 +659,7 @@ private struct CenterWorkspaceView: View {
                 .buttonStyle(.borderless)
                 .padding(.trailing, 10)
             }
-            .padding(.leading, 12)
+            .padding(.leading, store.data.settings.showHostSidebar ? 12 : 0)
             .frame(height: 38)
             .background(AppPalette.tabbar(scheme))
 
