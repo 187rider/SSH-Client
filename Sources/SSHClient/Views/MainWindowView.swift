@@ -22,107 +22,123 @@ struct MainWindowView: View {
             VStack(spacing: 0) {
                 // Permanent Top Titlebar + Controls (never hides on sidebar collapse or tab open)
                 HStack(spacing: 0) {
-                    Spacer().frame(width: 82)
+                    HStack(spacing: 0) {
+                        Spacer().frame(width: 82)
 
-                    Button {
-                        store.data.settings.showHostSidebar.toggle()
-                    } label: {
-                        Image(systemName: "sidebar.leading")
-                            .font(.system(size: 14))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                    .help("Toggle Host Sidebar")
+                        Button {
+                            store.data.settings.showHostSidebar.toggle()
+                        } label: {
+                            Image(systemName: "sidebar.leading")
+                                .font(.system(size: 14))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .help("Toggle Host Sidebar")
 
-                    Menu {
-                        Button("New Host…") { showAddHostSheet = true }
-                        Button("Quick Connect…") { showQuickConnect = true }
-                        Button("Local Shell") { workspace.openLocalDesktopSession() }
-                    } label: {
-                        Image(systemName: "plus.circle")
-                            .font(.system(size: 13))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
+                        if store.data.settings.showHostSidebar {
+                            Spacer(minLength: 4)
+                        }
+
+                        Menu {
+                            Button("New Host…") { showAddHostSheet = true }
+                            Button("Quick Connect…") { showQuickConnect = true }
+                            Button("Local Shell") { workspace.openLocalDesktopSession() }
+                        } label: {
+                            Image(systemName: "plus.circle")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 24, height: 28)
+                                .contentShape(Rectangle())
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .padding(.leading, store.data.settings.showHostSidebar ? 0 : 4)
+                        .padding(.trailing, store.data.settings.showHostSidebar ? 10 : 6)
                     }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .padding(.leading, 4)
+                    .frame(width: store.data.settings.showHostSidebar ? 266 : nil, height: 38)
+                    .background(
+                        (store.data.settings.showHostSidebar ? AppPalette.sidebar(scheme) : AppPalette.tabbar(scheme))
+                            .opacity(store.data.settings.translucentWindow ? 0.55 : 1.0),
+                        ignoresSafeAreaEdges: []
+                    )
 
                     if store.data.settings.showHostSidebar {
-                        Spacer().frame(width: 124)
                         Rectangle()
                             .fill(AppPalette.border(scheme))
                             .frame(width: 1)
                     }
 
-                    Text(workspace.railMode.rawValue)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .fixedSize()
-                        .padding(.leading, 12)
+                    HStack(spacing: 0) {
+                        Text(workspace.railMode.rawValue)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .fixedSize()
+                            .padding(.leading, store.data.settings.showHostSidebar ? 12 : 6)
 
-                    WindowDragArea()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        WindowDragArea()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    HStack(spacing: 4) {
-                        if workspace.railMode == .desktop {
-                            Menu {
-                                ForEach(DesktopSplitLayout.allCases) { layout in
-                                    Button {
-                                        store.data.settings.desktopLayout = layout
-                                    } label: {
-                                        HStack {
-                                            Text(layout.rawValue)
-                                            if store.data.settings.desktopLayout == layout {
-                                                Image(systemName: "checkmark")
+                        HStack(spacing: 4) {
+                            if workspace.railMode == .desktop {
+                                Menu {
+                                    ForEach(DesktopSplitLayout.allCases) { layout in
+                                        Button {
+                                            store.data.settings.desktopLayout = layout
+                                        } label: {
+                                            HStack {
+                                                Text(layout.rawValue)
+                                                if store.data.settings.desktopLayout == layout {
+                                                    Image(systemName: "checkmark")
+                                                }
                                             }
                                         }
                                     }
+                                } label: {
+                                    Image(systemName: "rectangle.split.1x2")
+                                        .frame(width: 26, height: 26)
+                                        .contentShape(Rectangle())
                                 }
-                            } label: {
-                                Image(systemName: "rectangle.split.1x2")
+                                .menuStyle(.borderlessButton)
+                                .fixedSize()
+                                .help("Desktop Split Layout")
+                            }
+
+                            Button { showQuickConnect = true } label: {
+                                Image(systemName: "bolt.horizontal")
                                     .frame(width: 26, height: 26)
                                     .contentShape(Rectangle())
                             }
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
-                            .help("Desktop Split Layout")
-                        }
+                            .help("Quick Connect")
 
-                        Button { showQuickConnect = true } label: {
-                            Image(systemName: "bolt.horizontal")
-                                .frame(width: 26, height: 26)
-                                .contentShape(Rectangle())
-                        }
-                        .help("Quick Connect")
+                            Button { workspace.openLocalDesktopSession() } label: {
+                                Image(systemName: "plus")
+                                    .frame(width: 26, height: 26)
+                                    .contentShape(Rectangle())
+                            }
+                            .help("New Local Shell (Cmd+T)")
 
-                        Button { workspace.openLocalDesktopSession() } label: {
-                            Image(systemName: "plus")
-                                .frame(width: 26, height: 26)
-                                .contentShape(Rectangle())
+                            Button {
+                                store.data.settings.showRightInspector.toggle()
+                            } label: {
+                                Image(systemName: "sidebar.trailing")
+                                    .foregroundStyle(store.data.settings.showRightInspector ? AppPalette.accent : .secondary)
+                                    .frame(width: 26, height: 26)
+                                    .contentShape(Rectangle())
+                            }
+                            .help("Toggle Telemetry Inspector")
                         }
-                        .help("New Local Shell (Cmd+T)")
-
-                        Button {
-                            store.data.settings.showRightInspector.toggle()
-                        } label: {
-                            Image(systemName: "sidebar.trailing")
-                                .foregroundStyle(store.data.settings.showRightInspector ? AppPalette.accent : .secondary)
-                                .frame(width: 26, height: 26)
-                                .contentShape(Rectangle())
-                        }
-                        .help("Toggle Telemetry Inspector")
+                        .buttonStyle(.borderless)
+                        .fixedSize()
+                        .padding(.trailing, 10)
                     }
-                    .buttonStyle(.borderless)
-                    .fixedSize()
-                    .padding(.trailing, 10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(AppPalette.tabbar(scheme), ignoresSafeAreaEdges: [])
                 }
                 .frame(height: 38)
-                .background(AppPalette.tabbar(scheme))
+                .zIndex(10)
 
                 HStack(spacing: 0) {
                     // Unified Left Sidebar (Icon Rail + Collapsible Host Tree)
@@ -146,7 +162,10 @@ struct MainWindowView: View {
                             .clipped()
                         }
                         .frame(width: 266)
-                        .background(AppPalette.sidebar(scheme).opacity(store.data.settings.translucentWindow ? 0.55 : 1.0))
+                        .background(
+                            AppPalette.sidebar(scheme).opacity(store.data.settings.translucentWindow ? 0.55 : 1.0),
+                            ignoresSafeAreaEdges: []
+                        )
 
                         Rectangle()
                             .fill(AppPalette.border(scheme))
