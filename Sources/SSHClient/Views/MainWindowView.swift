@@ -683,6 +683,7 @@ private struct CenterWorkspaceView: View {
                     .padding(.vertical, 5)
                 }
                 .background(AppPalette.tabbar(scheme))
+                .fixedSize(horizontal: false, vertical: true)
             }
 
             Rectangle().fill(AppPalette.border(scheme)).frame(height: 1)
@@ -691,13 +692,16 @@ private struct CenterWorkspaceView: View {
             if let ds = workspace.activeDesktopSession {
                 ActiveDesktopBody(desktop: ds)
                     .id(ds.id)
+                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
             } else {
                 EmptyWorkspaceView(
                     showAddHostSheet: $showAddHostSheet,
                     showQuickConnect: $showQuickConnect
                 )
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
             }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .top)
     }
 }
 

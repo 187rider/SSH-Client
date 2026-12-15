@@ -393,6 +393,10 @@ struct TerminalRepresentable: NSViewRepresentable {
             container.onFocus = onFocus
         }
     }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions(by: CGSize(width: 400, height: 300))
+    }
 }
 
 final class FocusAwareTerminalContainer: NSView {
@@ -403,7 +407,15 @@ final class FocusAwareTerminalContainer: NSView {
         self.terminalView = terminalView
         self.onFocus = onFocus
         super.init(frame: .zero)
+        setContentHuggingPriority(.defaultLow, for: .horizontal)
+        setContentHuggingPriority(.defaultLow, for: .vertical)
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         terminalView.translatesAutoresizingMaskIntoConstraints = false
+        terminalView.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        terminalView.setContentHuggingPriority(.defaultLow, for: .vertical)
+        terminalView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        terminalView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         addSubview(terminalView)
         NSLayoutConstraint.activate([
             terminalView.leadingAnchor.constraint(equalTo: leadingAnchor),
