@@ -32,7 +32,7 @@ struct SSHClientApp: App {
                 .environmentObject(trustService)
                 .environmentObject(lockService)
                 .environmentObject(syncService)
-                .frame(minWidth: 1000, minHeight: 650)
+                .frame(minWidth: 360, maxWidth: .infinity, minHeight: 260, maxHeight: .infinity)
                 .onAppear {
                     NSApplication.shared.setActivationPolicy(.regular)
                     if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
@@ -44,6 +44,7 @@ struct SSHClientApp: App {
                 }
         }
         .windowStyle(.hiddenTitleBar)
+        .windowResizability(.automatic)
         .defaultSize(width: 1280, height: 780)
         .commands {
             CommandGroup(replacing: .newItem) {

@@ -81,7 +81,9 @@ struct WindowChromeConfigurator: NSViewRepresentable {
             window.toolbarStyle = .unifiedCompact
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
-            window.styleMask.insert(.fullSizeContentView)
+            window.styleMask.insert([.resizable, .fullSizeContentView])
+            window.minSize = NSSize(width: 360, height: 260)
+            window.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
             window.isMovableByWindowBackground = false
             window.isOpaque = !translucent
             window.backgroundColor = translucent ? .clear : .windowBackgroundColor
