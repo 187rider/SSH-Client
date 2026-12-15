@@ -241,6 +241,14 @@ final class TerminalSession: ObservableObject, Identifiable, TerminalViewDelegat
 
     private func startLocalShell() {
         state = .connecting
+        let dims = readTerminalDimensions()
+        let frame = terminalView.frame
+        cachedWindowSize = winsize(
+            ws_row: UInt16(max(1, dims.rows)),
+            ws_col: UInt16(max(1, dims.cols)),
+            ws_xpixel: UInt16(max(0, Int(frame.width))),
+            ws_ypixel: UInt16(max(0, Int(frame.height)))
+        )
         let proc = LocalProcess(delegate: self, dispatchQueue: .main)
         self.localProcess = proc
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
@@ -250,11 +258,29 @@ final class TerminalSession: ObservableObject, Identifiable, TerminalViewDelegat
         proc.startProcess(executable: shell, args: ["-l"], environment: env, currentDirectory: home)
         state = .connected
 
+        // Sync PTY size once initial SwiftUI/AppKit layout completes.
+        DispatchQueue.main.async { [weak self] in
+            self?.syncCurrentWindowSizeToPTY()
+        }
+
         if let cmd = initialCommand, !cmd.isEmpty {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                 self?.sendText(cmd + "\n")
             }
         }
+    }
+
+    private func syncCurrentWindowSizeToPTY() {
+        let dims = readTerminalDimensions()
+        let frame = terminalView.frame
+        var ws = winsize(
+            ws_row: UInt16(max(1, dims.rows)),
+            ws_col: UInt16(max(1, dims.cols)),
+            ws_xpixel: UInt16(max(0, Int(frame.width))),
+            ws_ypixel: UInt16(max(0, Int(frame.height)))
+        )
+        cachedWindowSize = ws
+        _ = localProcess?.updateWindowSize(&ws)
     }
 
     private func startSSH() {
@@ -368,6 +394,21 @@ final class TerminalSession: ObservableObject, Identifiable, TerminalViewDelegat
         try await client.withPTY(ptyRequest, environment: envRequests) { [weak self] inbound, outbound in
             guard let self else { return }
             self.stdinWriter = outbound
+
+            // Sync live terminal dimensions in case the view resized while SSH was connecting.
+            let liveSize = await MainActor.run { () -> (cols: Int, rows: Int, width: Int, height: Int) in
+                let d = self.readTerminalDimensions()
+                let f = self.terminalView.frame
+                return (max(1, d.cols), max(1, d.rows), max(0, Int(f.width)), max(0, Int(f.height)))
+            }
+            if liveSize.cols != cols || liveSize.rows != rows {
+                try? await outbound.changeSize(
+                    cols: liveSize.cols,
+                    rows: liveSize.rows,
+                    pixelWidth: liveSize.width,
+                    pixelHeight: liveSize.height
+                )
+            }
 
             var readyFired = false
             let fallbackReadyTask: Task<Void, Never>? = hasReadyCallback ? Task { @MainActor [weak self] in
@@ -506,23 +547,28 @@ final class TerminalSession: ObservableObject, Identifiable, TerminalViewDelegat
     }
 
     nonisolated func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
-        let writer = stdinWriter
+        let clampedCols = max(1, newCols)
+        let clampedRows = max(1, newRows)
         Task { @MainActor [weak self] in
-            if let self {
-                self.cols = max(1, newCols)
-                self.rows = max(1, newRows)
-                let frame = self.terminalView.frame
-                self.cachedWindowSize = winsize(
-                    ws_row: UInt16(max(1, newRows)),
-                    ws_col: UInt16(max(1, newCols)),
-                    ws_xpixel: UInt16(max(0, Int(frame.width))),
-                    ws_ypixel: UInt16(max(0, Int(frame.height)))
-                )
-            }
-        }
-        Task {
-            if let writer {
-                try? await writer.changeSize(cols: max(1, newCols), rows: max(1, newRows), pixelWidth: 0, pixelHeight: 0)
+            guard let self else { return }
+            self.cols = clampedCols
+            self.rows = clampedRows
+            let frame = self.terminalView.frame
+            let pxW = max(0, Int(frame.width))
+            let pxH = max(0, Int(frame.height))
+            var ws = winsize(
+                ws_row: UInt16(clampedRows),
+                ws_col: UInt16(clampedCols),
+                ws_xpixel: UInt16(pxW),
+                ws_ypixel: UInt16(pxH)
+            )
+            self.cachedWindowSize = ws
+            _ = self.localProcess?.updateWindowSize(&ws)
+
+            if let writer = self.stdinWriter {
+                Task {
+                    try? await writer.changeSize(cols: clampedCols, rows: clampedRows, pixelWidth: pxW, pixelHeight: pxH)
+                }
             }
         }
     }

@@ -84,7 +84,9 @@ struct TerminalTabView: View {
                             node: rootNode,
                             showPaneHeader: rootNode.allSessionIds.count > 1
                         )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
 
                 if workspace.showSnippetsDrawer {
@@ -421,9 +423,17 @@ final class FocusAwareTerminalContainer: NSView {
         super.mouseDown(with: event)
     }
 
+    override func layout() {
+        super.layout()
+        if bounds.size.width > 0, bounds.size.height > 0, terminalView.frame != bounds {
+            terminalView.frame = bounds
+        }
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil {
+            needsLayout = true
             window?.makeFirstResponder(terminalView)
         }
     }

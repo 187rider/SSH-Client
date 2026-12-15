@@ -888,8 +888,10 @@ private struct TerminalActionTelemetryBar: View {
         HStack(spacing: 10) {
             if let monitor = desktop.monitor {
                 MonitorBannerStatsView(monitor: monitor, host: desktop.host)
+            } else if let session {
+                LocalShellDimensionsLabel(session: session)
             } else {
-                Text("Local Shell · \(session?.cols ?? 100)×\(session?.rows ?? 30)")
+                Text("Local Shell")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
             }
@@ -1156,6 +1158,16 @@ private struct ShellQuickPopoverView: View {
         .padding(16)
         .frame(width: 340, height: 380)
         .background(AppPalette.card(scheme))
+    }
+}
+
+private struct LocalShellDimensionsLabel: View {
+    @ObservedObject var session: TerminalSession
+
+    var body: some View {
+        Text("Local Shell · \(session.cols)×\(session.rows)")
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(.secondary)
     }
 }
 
