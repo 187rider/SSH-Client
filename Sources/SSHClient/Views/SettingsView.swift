@@ -1381,7 +1381,7 @@ struct SettingsView: View {
 
                 Text("Welcome to SSH Client")
                     .font(.title2.bold())
-                Text("Version 1.0 (Native macOS)")
+                Text("Version \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.3") (Build \(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "4")) · Native macOS")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
