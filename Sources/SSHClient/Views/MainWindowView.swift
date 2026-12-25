@@ -908,6 +908,7 @@ private struct TerminalActionTelemetryBar: View {
 
             HStack(spacing: 4) {
                 Button {
+                    FloatingHoverTooltipController.shared.hide()
                     showShellPopover.toggle()
                 } label: {
                     Image(systemName: "curlybraces")
@@ -915,7 +916,11 @@ private struct TerminalActionTelemetryBar: View {
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
-                .help("Shell Commands")
+                .hoverDescription(
+                    "Shell Commands",
+                    description: "Open quick shell commands and saved command snippets.",
+                    suppressed: showShellPopover
+                )
                 .popover(isPresented: $showShellPopover, arrowEdge: .top) {
                     ShellQuickPopoverView(isPresented: $showShellPopover)
                 }
@@ -927,7 +932,11 @@ private struct TerminalActionTelemetryBar: View {
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
-                .help("Split Horizontally (Cmd+D)")
+                .hoverDescription(
+                    "Split Terminal",
+                    description: "Split the focused terminal pane side by side.",
+                    shortcut: "⌘D"
+                )
 
                 Button {
                     workspace.showSearchBar.toggle()
@@ -936,7 +945,11 @@ private struct TerminalActionTelemetryBar: View {
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
-                .help("Find in Terminal (Cmd+F)")
+                .hoverDescription(
+                    "Find in Terminal",
+                    description: "Search output and scrollback history in this terminal.",
+                    shortcut: "⌘F"
+                )
 
                 Button {
                     workspace.broadcastEnabled.toggle()
@@ -946,7 +959,13 @@ private struct TerminalActionTelemetryBar: View {
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
-                .help("Broadcast Input")
+                .hoverDescription(
+                    "Broadcast Input",
+                    description: workspace.broadcastEnabled
+                        ? "Active: keystrokes and snippets are sent to all panes in this tab. Click to turn off."
+                        : "Send keystrokes and snippets simultaneously to all split panes in this tab.",
+                    shortcut: "⇧⌘B"
+                )
 
                 Button {
                     session?.clearScreenAndScrollback()
@@ -955,7 +974,11 @@ private struct TerminalActionTelemetryBar: View {
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
-                .help("Clear Scrollback (Cmd+K)")
+                .hoverDescription(
+                    "Clear Scrollback",
+                    description: "Clear the terminal screen and erase scrollback history.",
+                    shortcut: "⌘K"
+                )
 
                 Button {
                     session?.reconnect()
@@ -964,7 +987,10 @@ private struct TerminalActionTelemetryBar: View {
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
-                .help("Reconnect Terminal")
+                .hoverDescription(
+                    "Reconnect Terminal",
+                    description: "Close and re-establish the current terminal session."
+                )
 
                 Button {
                     SecurityLockService.shared.lockNow()
@@ -973,11 +999,16 @@ private struct TerminalActionTelemetryBar: View {
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
-                .help("Lock App (Cmd+Shift+L)")
+                .hoverDescription(
+                    "Lock SSH Client",
+                    description: "Immediately lock the app, blank workspaces, and require authentication.",
+                    shortcut: "⇧⌘L"
+                )
 
                 if let host = desktop.host {
                     let country = CountryGeoService.shared.info(for: host.host)
                     let badgeText = country.map { "\($0.flagEmoji) \($0.countryCode)" } ?? IPClassifier.classify(host.host).badge
+                    let regionTitle = country.map { "\($0.flagEmoji) \($0.localizedName)" } ?? IPClassifier.classify(host.host).badge
                     Text(badgeText)
                         .font(.system(size: 10, weight: .semibold))
                         .fixedSize()
@@ -986,6 +1017,10 @@ private struct TerminalActionTelemetryBar: View {
                         .background(AppPalette.accent.opacity(0.18))
                         .foregroundStyle(AppPalette.accent)
                         .clipShape(Capsule())
+                        .hoverDescription(
+                            regionTitle,
+                            description: "Detected network region for \(host.host)."
+                        )
                 }
             }
             .buttonStyle(.borderless)

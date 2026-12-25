@@ -410,3 +410,276 @@ struct ResizableSplitView<First: View, Second: View>: View {
         )
     }
 }
+
+// MARK: - Floating Hover Description Popup (Non-Activating)
+
+@MainActor
+final class FloatingHoverTooltipController {
+    static let shared = FloatingHoverTooltipController()
+
+    private var panel: NSPanel?
+    private var activeToken: UUID?
+    private var pendingToken: UUID?
+    private var pendingTask: Task<Void, Never>?
+    private var resignObserver: NSObjectProtocol?
+
+    private init() {
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.hide()
+            }
+        }
+    }
+
+    func scheduleShow(
+        token: UUID,
+        title: String,
+        description: String,
+        shortcut: String?,
+        anchorView: NSView?
+    ) {
+        pendingTask?.cancel()
+        pendingToken = token
+        guard !SecurityLockService.isCurrentlyLocked else {
+            hide()
+            return
+        }
+        let alreadyVisible = panel?.isVisible == true
+        let delayMs: UInt64 = alreadyVisible ? 70 : 380
+
+        pendingTask = Task { @MainActor [weak self, weak anchorView] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled, let self, self.pendingToken == token, let anchorView, let window = anchorView.window else { return }
+            guard !SecurityLockService.isCurrentlyLocked else {
+                self.hide()
+                return
+            }
+            self.pendingToken = nil
+            self.showNow(
+                token: token,
+                title: title,
+                description: description,
+                shortcut: shortcut,
+                anchorView: anchorView,
+                window: window,
+                animateFade: !alreadyVisible
+            )
+        }
+    }
+
+    func hide(token: UUID? = nil) {
+        if let token {
+            if pendingToken == token {
+                pendingTask?.cancel()
+                pendingTask = nil
+                pendingToken = nil
+            }
+            if activeToken == token {
+                activeToken = nil
+                panel?.orderOut(nil)
+            }
+        } else {
+            pendingTask?.cancel()
+            pendingTask = nil
+            pendingToken = nil
+            activeToken = nil
+            panel?.orderOut(nil)
+        }
+    }
+
+    private func showNow(
+        token: UUID,
+        title: String,
+        description: String,
+        shortcut: String?,
+        anchorView: NSView,
+        window: NSWindow,
+        animateFade: Bool
+    ) {
+        let tipPanel: NSPanel
+        if let existing = panel {
+            tipPanel = existing
+        } else {
+            let created = NSPanel(
+                contentRect: .zero,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            created.isOpaque = false
+            created.backgroundColor = .clear
+            created.hasShadow = true
+            created.ignoresMouseEvents = true
+            created.level = .floating
+            created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+            created.hidesOnDeactivate = true
+            panel = created
+            tipPanel = created
+        }
+
+        let hosting = NSHostingView(
+            rootView: HoverTooltipCardView(title: title, description: description, shortcut: shortcut)
+        )
+        hosting.appearance = window.effectiveAppearance
+        hosting.layoutSubtreeIfNeeded()
+        let size = hosting.fittingSize
+        hosting.frame = NSRect(origin: .zero, size: size)
+        tipPanel.contentView = hosting
+        tipPanel.appearance = window.effectiveAppearance
+
+        let rectInWindow = anchorView.convert(anchorView.bounds, to: nil)
+        let anchorScreen = window.convertToScreen(rectInWindow)
+
+        var originX = anchorScreen.midX - size.width / 2
+        var originY = anchorScreen.maxY + 8
+
+        if let vis = (window.screen ?? NSScreen.main)?.visibleFrame.insetBy(dx: 8, dy: 8) {
+            originX = min(max(originX, vis.minX), vis.maxX - size.width)
+            if originY + size.height > vis.maxY {
+                originY = max(vis.minY, anchorScreen.minY - size.height - 8)
+            }
+        }
+
+        activeToken = token
+        tipPanel.setFrame(NSRect(x: originX, y: originY, width: size.width, height: size.height), display: true)
+
+        if animateFade {
+            tipPanel.alphaValue = 0
+            tipPanel.orderFront(nil)
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.12
+                tipPanel.animator().alphaValue = 1
+            }
+        } else {
+            tipPanel.alphaValue = 1
+            tipPanel.orderFront(nil)
+        }
+    }
+}
+
+private struct HoverTooltipCardView: View {
+    let title: String
+    let description: String
+    let shortcut: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .center, spacing: 6) {
+                Text(title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if let shortcut, !shortcut.isEmpty {
+                    Text(shortcut)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.primary.opacity(0.09))
+                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                }
+            }
+            Text(description)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .frame(width: 226, alignment: .leading)
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.96))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(Color.primary.opacity(0.14), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+private final class HoverAnchorBox: ObservableObject {
+    weak var view: NSView?
+}
+
+private struct HoverAnchorProbe: NSViewRepresentable {
+    let box: HoverAnchorBox
+
+    func makeNSView(context: Context) -> NSView {
+        let view = PassThroughAnchorView(frame: .zero)
+        box.view = view
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        box.view = nsView
+    }
+
+    private final class PassThroughAnchorView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+}
+
+private struct HoverDescriptionModifier: ViewModifier {
+    let title: String
+    let description: String
+    let shortcut: String?
+    let suppressed: Bool
+
+    @State private var token = UUID()
+    @StateObject private var anchorBox = HoverAnchorBox()
+
+    func body(content: Content) -> some View {
+        content
+            .background(HoverAnchorProbe(box: anchorBox))
+            .onHover { hovering in
+                if hovering && !suppressed {
+                    FloatingHoverTooltipController.shared.scheduleShow(
+                        token: token,
+                        title: title,
+                        description: description,
+                        shortcut: shortcut,
+                        anchorView: anchorBox.view
+                    )
+                } else {
+                    FloatingHoverTooltipController.shared.hide(token: token)
+                }
+            }
+            .onChange(of: suppressed) { _, isSuppressed in
+                if isSuppressed {
+                    FloatingHoverTooltipController.shared.hide(token: token)
+                }
+            }
+            .simultaneousGesture(
+                TapGesture().onEnded {
+                    FloatingHoverTooltipController.shared.hide()
+                }
+            )
+            .onDisappear {
+                FloatingHoverTooltipController.shared.hide(token: token)
+            }
+            .accessibilityLabel(title)
+            .accessibilityHint(description)
+    }
+}
+
+extension View {
+    func hoverDescription(
+        _ title: String,
+        description: String,
+        shortcut: String? = nil,
+        suppressed: Bool = false
+    ) -> some View {
+        modifier(
+            HoverDescriptionModifier(
+                title: title,
+                description: description,
+                shortcut: shortcut,
+                suppressed: suppressed
+            )
+        )
+    }
+}
